@@ -512,26 +512,66 @@ final class NotchRuntimeCoordinator {
         let reader = activeAuthReader
         let urlSession = self.urlSession
         let endpoint = usageEndpoint
+        let accountsService = self.accountsService
         usageTask = Task { [weak self] in
             var readCredentials: CodexCredentials?
-            let authFingerprint = reader.authFileFingerprint()
+            var authFingerprint = reader.authFileFingerprint()
             do {
                 let credentials = try reader.read()
                 readCredentials = credentials
-                let snapshot = try await CodexUsageClient(
-                    credentials: credentials,
-                    session: urlSession,
-                    endpoint: endpoint
-                ).fetch()
+                let snapshot: UsageSnapshot
+                do {
+                    snapshot = try await CodexUsageClient(
+                        credentials: credentials,
+                        session: urlSession,
+                        endpoint: endpoint
+                    ).fetch()
+                } catch CodexUsageError.reauthenticationRequired {
+                    guard let accountsService else {
+                        throw CodexUsageError.reauthenticationRequired
+                    }
+                    let recovery = await accountsService.recoverSharedAuthAfterUnauthorized(
+                        failedCredentials: credentials,
+                        previousFingerprint: authFingerprint
+                    )
+                    switch recovery {
+                    case let .retryWithUpdatedCredentials(updatedCredentials, updatedFingerprint):
+                        readCredentials = updatedCredentials
+                        authFingerprint = updatedFingerprint
+                        snapshot = try await CodexUsageClient(
+                            credentials: updatedCredentials,
+                            session: urlSession,
+                            endpoint: endpoint
+                        ).fetch()
+                    case .deferredToRunningCodex, .transientFailure:
+                        guard !Task.isCancelled else { return }
+                        let resolvedCredentials = readCredentials
+                        let resolvedFingerprint = authFingerprint
+                        await MainActor.run { [weak self] in
+                            guard let self, self.usageRequestID == requestID else { return }
+                            self.lastObservedAuthFileFingerprint = resolvedFingerprint
+                            self.accountsService?.recordSharedAuthUsageTransientFailure(
+                                credentials: resolvedCredentials
+                            )
+                            self.recomputeSessionAuthDrift()
+                            self.render()
+                        }
+                        return
+                    case .reauthRequired:
+                        throw CodexUsageError.reauthenticationRequired
+                    }
+                }
                 guard !Task.isCancelled else { return }
+                let finalCredentials = readCredentials ?? credentials
+                let finalFingerprint = authFingerprint
                 await MainActor.run { [weak self] in
                     guard let self, self.usageRequestID == requestID else { return }
                     self.usage = snapshot
-                    self.usageCredentials = credentials
-                    self.usageAuthModifiedAt = authFingerprint?.modifiedAt
-                    self.lastObservedAuthFileFingerprint = authFingerprint
+                    self.usageCredentials = finalCredentials
+                    self.usageAuthModifiedAt = finalFingerprint?.modifiedAt
+                    self.lastObservedAuthFileFingerprint = finalFingerprint
                     self.accountsService?.recordSharedAuthUsageSuccess(
-                        credentials: credentials,
+                        credentials: finalCredentials,
                         snapshot: snapshot
                     )
                     self.recomputeSessionAuthDrift()
@@ -540,9 +580,10 @@ final class NotchRuntimeCoordinator {
             } catch {
                 guard !Task.isCancelled else { return }
                 let resolvedCredentials = readCredentials
+                let resolvedFingerprint = authFingerprint
                 await MainActor.run { [weak self] in
                     guard let self, self.usageRequestID == requestID else { return }
-                    self.lastObservedAuthFileFingerprint = authFingerprint
+                    self.lastObservedAuthFileFingerprint = resolvedFingerprint
                     self.accountsService?.recordSharedAuthUsageFailure(
                         credentials: resolvedCredentials,
                         error: error

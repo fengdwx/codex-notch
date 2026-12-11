@@ -1332,6 +1332,15 @@ final class AccountsTests: XCTestCase {
             "tok-c": 200
         ]
         AccountMockURLProtocol.requestHandler = { request in
+            if request.url?.path.hasSuffix("/oauth/token") == true {
+                let response = HTTPURLResponse(
+                    url: request.url ?? mockEndpoint,
+                    statusCode: 401,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, Data(#"{"error":"refresh_token_invalidated"}"#.utf8))
+            }
             let token = request.value(forHTTPHeaderField: "Authorization")?
                 .replacingOccurrences(of: "Bearer ", with: "") ?? ""
             let code = statusByToken[token] ?? 500

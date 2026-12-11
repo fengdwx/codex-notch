@@ -1,5 +1,17 @@
+import AppKit
 import Combine
 import Foundation
+
+enum SharedAuthUnauthorizedRecovery: Equatable, Sendable {
+    case retryWithUpdatedCredentials(CodexCredentials, CodexAuthFileFingerprint?)
+    case deferredToRunningCodex
+    case transientFailure
+    case reauthRequired
+}
+
+private enum DeferredTokenRefreshError: Error {
+    case awaitingRunningCodex
+}
 
 enum AccountSwitchPhase: Equatable, Sendable {
     case idle
@@ -19,6 +31,8 @@ final class AccountsService: ObservableObject {
     let vault: AccountVault
     let homeStore: AccountHomeStore
 
+    static let postSwitchAuthGraceInterval: TimeInterval = 20
+
     private let repository: AccountRepository
     private let launcher: CodexLaunching
     private let sessionDetector: CodexSessionDetecting
@@ -26,8 +40,13 @@ final class AccountsService: ObservableObject {
     private let defaultCodexHome: URL
     private let urlSession: URLSession
     private let usageEndpoint: URL
+    private let tokenRefreshEndpoint: URL?
     private let codexBinaryProvider: () -> URL?
+    private let isCodexAppRunning: () -> Bool
+    private let nowProvider: () -> Date
     private var switchCompletionResetTask: Task<Void, Never>?
+    @MainActor private var inFlightTokenRefreshes: [UUID: Task<Data, Error>] = [:]
+    @MainActor private var lastSwitchCompletedAt: Date?
     private lazy var isolatedLoginService: IsolatedLoginService = IsolatedLoginService(
         rootDirectory: paths.root.appendingPathComponent("PendingLogins", isDirectory: true),
         fileManager: fileManager,
@@ -53,7 +72,14 @@ final class AccountsService: ObservableObject {
         defaultCodexHome: URL? = nil,
         urlSession: URLSession = CodexUsageClient.defaultSession,
         usageEndpoint: URL = CodexUsageClient.defaultEndpoint,
-        codexBinaryProvider: @escaping () -> URL? = { CodexBinaryLocator.locate() }
+        tokenRefreshEndpoint: URL? = nil,
+        codexBinaryProvider: @escaping () -> URL? = { CodexBinaryLocator.locate() },
+        isCodexAppRunning: @escaping () -> Bool = {
+            !NSRunningApplication.runningApplications(
+                withBundleIdentifier: LiveCodexLauncher.bundleIdentifier
+            ).isEmpty
+        },
+        nowProvider: @escaping () -> Date = { .now }
     ) {
         self.paths = paths
         self.vault = AccountVault(directory: paths.vaultDirectory, fileManager: fileManager)
@@ -66,7 +92,10 @@ final class AccountsService: ObservableObject {
             .appendingPathComponent(".codex", isDirectory: true)
         self.urlSession = urlSession
         self.usageEndpoint = usageEndpoint
+        self.tokenRefreshEndpoint = tokenRefreshEndpoint
         self.codexBinaryProvider = codexBinaryProvider
+        self.isCodexAppRunning = isCodexAppRunning
+        self.nowProvider = nowProvider
     }
 
     static let shared = AccountsService(sessionDetector: LiveCodexSessionDetector())
@@ -267,6 +296,24 @@ final class AccountsService: ObservableObject {
         let sourceIdentity = sourceAuthData.flatMap { try? AccountIdentityParser.parse($0) }
         captureActiveAuth()
 
+        // Wait for any in-flight OAuth token rotation touching the target or
+        // outgoing account so `switchTo` never writes a pre-rotation refresh_token.
+        let pendingRefreshes: [Task<Data, Error>] = await MainActor.run {
+            var tasks: [Task<Data, Error>] = []
+            if let targetRefresh = inFlightTokenRefreshes[id] {
+                tasks.append(targetRefresh)
+            }
+            if let activeAccountID,
+               activeAccountID != id,
+               let activeRefresh = inFlightTokenRefreshes[activeAccountID] {
+                tasks.append(activeRefresh)
+            }
+            return tasks
+        }
+        for pending in pendingRefreshes {
+            _ = try? await pending.value
+        }
+
         let authData = try authDataForLaunch(id)
         let targetIdentity = try AccountIdentityParser.parse(authData)
 
@@ -298,8 +345,10 @@ final class AccountsService: ObservableObject {
             guard let index = accounts.firstIndex(where: { $0.id == id }) else {
                 throw AccountError.accountNotFound
             }
+            let completedAt = nowProvider()
             activeAccountID = id
-            accounts[index].lastUsedAt = .now
+            lastSwitchCompletedAt = completedAt
+            accounts[index].lastUsedAt = completedAt
             try persist()
             onActiveAccountChanged?()
         }
@@ -430,6 +479,17 @@ final class AccountsService: ObservableObject {
     // MARK: - Quota
 
     static func availabilityStatus(for error: Error) -> AccountAvailabilityStatus? {
+        if error is DeferredTokenRefreshError {
+            return nil
+        }
+        if let refreshError = error as? CodexTokenRefreshError {
+            switch refreshError {
+            case .missingRefreshToken, .permanent:
+                return .reauthRequired
+            case .transientHTTPStatus, .invalidResponse, .identityMismatch:
+                return nil
+            }
+        }
         if let usageError = error as? CodexUsageError {
             switch usageError {
             case .reauthenticationRequired:
@@ -460,24 +520,43 @@ final class AccountsService: ObservableObject {
         }
 
         do {
-            let data = try quotaAuthData(for: id)
-            let identity = try? AccountIdentityParser.parse(data)
-            let credentials = try CodexAuthReader.credentials(from: data)
-            let snapshot = try await CodexUsageClient(
-                credentials: credentials,
-                session: urlSession,
-                endpoint: usageEndpoint
-            ).fetch()
+            let initialData = try quotaAuthData(for: id)
+            let initialCredentials = try CodexAuthReader.credentials(from: initialData)
+            let activeData: Data
+            let snapshot: UsageSnapshot
 
+            do {
+                snapshot = try await CodexUsageClient(
+                    credentials: initialCredentials,
+                    session: urlSession,
+                    endpoint: usageEndpoint
+                ).fetch()
+                activeData = initialData
+            } catch CodexUsageError.reauthenticationRequired {
+                let recoveredData = try await recoverAccountAuthDataAfterUnauthorized(
+                    for: id,
+                    failedAccessToken: initialCredentials.accessToken
+                )
+                let recoveredCredentials = try CodexAuthReader.credentials(from: recoveredData)
+                snapshot = try await CodexUsageClient(
+                    credentials: recoveredCredentials,
+                    session: urlSession,
+                    endpoint: usageEndpoint
+                ).fetch()
+                activeData = recoveredData
+            }
+
+            let identity = try? AccountIdentityParser.parse(activeData)
             try await MainActor.run {
                 guard let index = accounts.firstIndex(where: { $0.id == id }) else {
                     throw AccountError.accountNotFound
                 }
                 accounts[index].quota = AccountQuota(
                     snapshot: snapshot,
-                    planType: identity?.planType ?? accounts[index].planType
+                    planType: identity?.planType ?? accounts[index].planType,
+                    checkedAt: nowProvider()
                 )
-                accounts[index].lastCheckedAt = .now
+                accounts[index].lastCheckedAt = nowProvider()
                 accounts[index].availabilityStatus = .available
                 if let identity {
                     apply(identity, to: &accounts[index])
@@ -490,7 +569,7 @@ final class AccountsService: ObservableObject {
             await MainActor.run {
                 if let status, let index = accounts.firstIndex(where: { $0.id == id }) {
                     accounts[index].availabilityStatus = status
-                    accounts[index].lastCheckedAt = .now
+                    accounts[index].lastCheckedAt = nowProvider()
                     failedQuotaAccountIDs.remove(id)
                     try? persist()
                 } else {
@@ -499,6 +578,259 @@ final class AccountsService: ObservableObject {
             }
             throw error
         }
+    }
+
+    func recoverSharedAuthAfterUnauthorized(
+        failedCredentials: CodexCredentials,
+        previousFingerprint: CodexAuthFileFingerprint?
+    ) async -> SharedAuthUnauthorizedRecovery {
+        let reader = CodexAuthReader(codexHome: defaultCodexHome)
+        let currentFingerprint = reader.authFileFingerprint(fileManager: fileManager)
+        guard let sharedData = try? Data(contentsOf: sharedAuthURL) else {
+            return .reauthRequired
+        }
+
+        // If Codex already refreshed `~/.codex/auth.json` on disk while our
+        // `/wham/usage` call was in flight, immediately retry with the new token.
+        if let diskCredentials = try? CodexAuthReader.credentials(from: sharedData),
+           diskCredentials.accessToken != failedCredentials.accessToken
+            || (previousFingerprint != nil && currentFingerprint != previousFingerprint) {
+            if let identity = try? AccountIdentityParser.parse(sharedData),
+               let matched = await MainActor.run(body: { self.match(identity) }) {
+                syncVaultIfFresher(sharedData, for: matched.id, preferCandidateOnTie: true)
+            }
+            return .retryWithUpdatedCredentials(diskCredentials, currentFingerprint)
+        }
+
+        // Never call `/oauth/token` concurrently with a running Codex Desktop or
+        // standalone CLI session on `~/.codex/auth.json`; rotating a single-use
+        // refresh_token under a running Codex process risks `refresh_token_reused`.
+        if await hasRunningCodexProcess() {
+            let shouldDefer = await MainActor.run {
+                shouldDeferUnauthorizedToRunningCodex(authData: sharedData)
+            }
+            return shouldDefer ? .deferredToRunningCodex : .reauthRequired
+        }
+
+        guard CodexOAuthTokenRefresher.hasRefreshToken(in: sharedData) else {
+            return .reauthRequired
+        }
+
+        let matchedID: UUID? = await MainActor.run {
+            guard let identity = try? AccountIdentityParser.parse(sharedData) else {
+                return nil
+            }
+            return match(identity)?.id
+        }
+
+        do {
+            let updatedData: Data
+            if let matchedID {
+                let task = try await acquireTokenRefreshTask(
+                    for: matchedID,
+                    failedAccessToken: failedCredentials.accessToken,
+                    updateSharedAuth: true,
+                    expectedSharedData: sharedData
+                )
+                updatedData = try await task.value
+            } else {
+                let refresher = CodexOAuthTokenRefresher(
+                    session: urlSession,
+                    endpointOverride: tokenRefreshEndpoint,
+                    nowProvider: nowProvider
+                )
+                updatedData = try await refresher.refresh(authData: sharedData)
+                // The server has already rotated `sharedData`'s refresh_token;
+                // update `~/.codex/auth.json` atomically as long as disk still
+                // holds that exact pre-rotation payload.
+                if let currentOnDisk = try? Data(contentsOf: sharedAuthURL),
+                   currentOnDisk == sharedData {
+                    try? PrivateFileWriter.write(
+                        updatedData,
+                        to: sharedAuthURL,
+                        fileManager: fileManager
+                    )
+                }
+            }
+
+            let updatedCredentials = try CodexAuthReader.credentials(from: updatedData)
+            let updatedFingerprint = reader.authFileFingerprint(fileManager: fileManager)
+            return .retryWithUpdatedCredentials(updatedCredentials, updatedFingerprint)
+        } catch {
+            if error is DeferredTokenRefreshError {
+                return .deferredToRunningCodex
+            }
+            if Self.availabilityStatus(for: error) == .reauthRequired {
+                return .reauthRequired
+            }
+            return .transientFailure
+        }
+    }
+
+    @MainActor
+    func recordSharedAuthUsageTransientFailure(credentials: CodexCredentials?) {
+        guard let index = reconcileTargetAccountIndex(for: credentials) else { return }
+        failedQuotaAccountIDs.insert(accounts[index].id)
+    }
+
+    private func recoverAccountAuthDataAfterUnauthorized(
+        for id: UUID,
+        failedAccessToken: String
+    ) async throws -> Data {
+        let sharedData = await MainActor.run {
+            matchingSharedAuthData(for: id)
+        }
+
+        if let sharedData {
+            if let diskCredentials = try? CodexAuthReader.credentials(from: sharedData),
+               diskCredentials.accessToken != failedAccessToken {
+                syncVaultIfFresher(sharedData, for: id, preferCandidateOnTie: true)
+                return sharedData
+            }
+
+            if await hasRunningCodexProcess() {
+                let shouldDefer = await MainActor.run {
+                    shouldDeferUnauthorizedToRunningCodex(authData: sharedData)
+                }
+                if shouldDefer {
+                    throw DeferredTokenRefreshError.awaitingRunningCodex
+                }
+                throw CodexUsageError.reauthenticationRequired
+            }
+
+            let task = try await acquireTokenRefreshTask(
+                for: id,
+                failedAccessToken: failedAccessToken,
+                updateSharedAuth: true,
+                expectedSharedData: sharedData
+            )
+            return try await task.value
+        }
+
+        let task = try await acquireTokenRefreshTask(
+            for: id,
+            failedAccessToken: failedAccessToken,
+            updateSharedAuth: false,
+            expectedSharedData: nil
+        )
+        return try await task.value
+    }
+
+    @MainActor
+    private func acquireTokenRefreshTask(
+        for id: UUID,
+        failedAccessToken: String,
+        updateSharedAuth: Bool,
+        expectedSharedData: Data?
+    ) throws -> Task<Data, Error> {
+        if switchPhase.isSwitching {
+            throw DeferredTokenRefreshError.awaitingRunningCodex
+        }
+        if let existing = inFlightTokenRefreshes[id] {
+            return existing
+        }
+
+        let currentData = try quotaAuthData(for: id)
+        if let currentCredentials = try? CodexAuthReader.credentials(from: currentData),
+           currentCredentials.accessToken != failedAccessToken {
+            return Task { currentData }
+        }
+        guard CodexOAuthTokenRefresher.hasRefreshToken(in: currentData) else {
+            throw CodexTokenRefreshError.missingRefreshToken
+        }
+
+        let refresher = CodexOAuthTokenRefresher(
+            session: urlSession,
+            endpointOverride: tokenRefreshEndpoint,
+            nowProvider: nowProvider
+        )
+        let task = Task<Data, Error> { [weak self] in
+            do {
+                let updatedData = try await refresher.refresh(authData: currentData)
+                guard let self else { return updatedData }
+
+                let stillManaged = await MainActor.run {
+                    self.accounts.contains(where: { $0.id == id })
+                }
+                if stillManaged {
+                    // Persist rotated credentials to Vault (0600) immediately so
+                    // caller cancellation or follow-up network errors never lose
+                    // a newly issued refresh_token.
+                    try self.vault.store(updatedData, for: id)
+                }
+
+                // Once `/oauth/token` succeeds, `expectedSharedData`'s refresh_token
+                // is consumed on the server. Update `~/.codex/auth.json` atomically
+                // whenever disk still holds that exact pre-rotation payload.
+                if updateSharedAuth,
+                   let expectedSharedData,
+                   let currentOnDisk = try? Data(contentsOf: self.sharedAuthURL),
+                   currentOnDisk == expectedSharedData {
+                    try? PrivateFileWriter.write(
+                        updatedData,
+                        to: self.sharedAuthURL,
+                        fileManager: self.fileManager
+                    )
+                }
+
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.inFlightTokenRefreshes.removeValue(forKey: id)
+                    if let index = self.accounts.firstIndex(where: { $0.id == id }) {
+                        if let updatedIdentity = try? AccountIdentityParser.parse(updatedData) {
+                            self.apply(updatedIdentity, to: &self.accounts[index])
+                        }
+                        if self.accounts[index].availabilityStatus == .reauthRequired {
+                            self.accounts[index].availabilityStatus = .available
+                        }
+                        try? self.persist()
+                    }
+                }
+                return updatedData
+            } catch {
+                await MainActor.run { [weak self] in
+                    _ = self?.inFlightTokenRefreshes.removeValue(forKey: id)
+                }
+                throw error
+            }
+        }
+        inFlightTokenRefreshes[id] = task
+        return task
+    }
+
+    private func hasRunningCodexProcess() async -> Bool {
+        let desktopRunning = await MainActor.run { isCodexAppRunning() }
+        if desktopRunning { return true }
+        let detector = sessionDetector
+        return await Task.detached(priority: .utility) {
+            !detector.externalSessions().isEmpty
+        }.value
+    }
+
+    @MainActor
+    private func shouldDeferUnauthorizedToRunningCodex(authData: Data) -> Bool {
+        guard CodexOAuthTokenRefresher.hasRefreshToken(in: authData) else {
+            return false
+        }
+        let now = nowProvider()
+        if AccountAuthFreshness.parse(authData).needsTokenRefresh(at: now) {
+            return true
+        }
+        if let lastSwitchCompletedAt,
+           now.timeIntervalSince(lastSwitchCompletedAt) < Self.postSwitchAuthGraceInterval {
+            return true
+        }
+        return false
+    }
+
+    private func matchingSharedAuthData(for id: UUID) -> Data? {
+        guard let profile = account(withID: id),
+              let sharedData = try? Data(contentsOf: sharedAuthURL),
+              let identity = try? AccountIdentityParser.parse(sharedData),
+              matches(identity, profile) else {
+            return nil
+        }
+        return sharedData
     }
 
     @MainActor
@@ -625,19 +957,17 @@ final class AccountsService: ObservableObject {
 
     private func quotaAuthData(for id: UUID) throws -> Data {
         let profile = account(withID: id)
-        // The active account's token in the shared home may be newer than the
-        // vault copy because Codex refreshes it in place. Promote monotonically
-        // when `auth.json` belongs to `id`, and never fall back to a stale
-        // vault token once the active account has been observed as signed out
-        // with no `~/.codex/auth.json` present.
-        if activeAccountID == id {
-            if let best = sharedAuthDataIfMatching(profile) {
-                return best
-            }
-            if profile?.availabilityStatus == .reauthRequired,
-               !fileManager.fileExists(atPath: sharedAuthURL.path) {
-                throw CodexAuthError.authFileUnavailable
-            }
+        // Prefer `~/.codex/auth.json` whenever it belongs to `id` because Codex
+        // refreshes active tokens in place. Never fall back to a stale vault
+        // copy once the active account has been observed as signed out with no
+        // `~/.codex/auth.json` present.
+        if let best = sharedAuthDataIfMatching(profile) {
+            return best
+        }
+        if activeAccountID == id,
+           profile?.availabilityStatus == .reauthRequired,
+           !fileManager.fileExists(atPath: sharedAuthURL.path) {
+            throw CodexAuthError.authFileUnavailable
         }
         return try vault.retrieve(id)
     }

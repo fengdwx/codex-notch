@@ -3774,7 +3774,7 @@ contracts:
 
   - id: ACCOUNTS-SWITCHER-UI-066
     title: On-demand vertical account drawer with live quota preview and shared Codex home
-    status: active
+    status: superseded
     statement: >-
       Preserve all shared CODEX_HOME (`~/.codex`), vault (`0700/0600`), token
       privacy, per-account quota tracking, and `.codex-global-state.json`
@@ -3847,6 +3847,73 @@ contracts:
       - docs/decisions/014-on-demand-account-drawer-and-live-preview.md
       - "manual: verify anchor bar, 5+ account filter pills, hover quota preview without height jump, scrolling past 5 cards, untimed confirm, and post-switch completion on physical-notch hardware"
     supersedes: [ACCOUNTS-SHARED-HOME-065]
+    superseded_by: ACCOUNTS-AUTH-REFRESH-070
+    last_verified_commit: null
+
+  - id: ACCOUNTS-AUTH-REFRESH-070
+    title: Refresh expired OAuth access tokens before marking accounts signed out
+    status: active
+    statement: >-
+      Preserve every layout, hover preview, filter pill, shared `~/.codex`,
+      `0700`/`0600` vault permission, `402`/`403` `.unavailable`, and privacy
+      guarantee in ACCOUNTS-SWITCHER-UI-066. Replace only the rule that any
+      HTTP 401 from `/wham/usage` immediately marks an account `.reauthRequired`
+      (`已退出`). When a standby Vault account returns HTTP 401 and holds a
+      non-empty `refresh_token`, CodexNotch performs a single-flight JSON
+      `refresh_token` exchange against `https://auth.openai.com/oauth/token`
+      (or a trusted `https://*.openai.com` `oauth_provenance.issuer`), verifies
+      account identity consistency, atomically persists rotated credentials
+      (`0600`) to Vault before retrying `/wham/usage` once, and recovers the
+      account to `.available` with live quota. Mark `.reauthRequired` (`已退出`)
+      only when `auth.json` is missing/invalid, `refresh_token` is absent, the
+      OAuth token endpoint permanently rejects the refresh token (`401`, `400`
+      with `invalid_grant`, `refresh_token_expired`, `refresh_token_reused`,
+      `refresh_token_invalidated`, or `refresh_token_revoked`), `/wham/usage`
+      still returns `401` immediately after a fresh token was minted, or a
+      fresh non-expired active token is rejected while Codex is running.
+      Transient refresh errors (network errors, timeouts, `429`/`5xx`, invalid
+      responses) must never mark an account `已退出` and instead record a stale
+      failure (`旧`). For the active account currently backing
+      `~/.codex/auth.json`, retry on disk updates; never call `/oauth/token`
+      concurrently while Codex Desktop or an external CLI session is running
+      (deferring expired/aged or post-switch-grace 401s with a `refresh_token`
+      as stale/`旧` instead of `已退出`); refresh in place only when no Codex
+      process is running and only write `~/.codex/auth.json` via compare-and-swap
+      against the pre-rotation bytes. `AccountsService.switchTo(_:)` must await
+      any in-flight token refresh for the target or outgoing account before
+      reading Vault credentials.
+    rationale: >-
+      ChatGPT/Codex OAuth `access_token` JWTs expire after 10 days (proactively
+      refreshed by Codex at 8 days) while `refresh_token` remains valid much
+      longer. Treating every `/wham/usage` 401 as signed out falsely marked idle
+      standby accounts `已退出` even though switching to them worked immediately
+      once Codex Desktop refreshed the token.
+    source: user-reported-incident
+    owner: project-maintainer
+    risk: critical
+    scope:
+      include: [oauth-token-refresh, account-availability-state, shared-auth-recovery, switch-concurrency]
+      exclude: [proactive-background-rotation, isolated-login-flow, ui-redesign, release-publishing]
+    examples:
+      positive: >-
+        A standby account idle for 11 days gets 401 on `/wham/usage`, refreshes
+        via `refresh_token` in one single-flight request, persists the rotated
+        credentials atomically to Vault, retries `/wham/usage` with HTTP 200,
+        and stays `.available` with live quota; a genuinely revoked refresh
+        token (`refresh_token_invalidated`) is marked `.reauthRequired` (`已退出`).
+      negative: >-
+        Marking a refreshable expired-access-token standby account `已退出`,
+        firing two concurrent `/oauth/token` requests for the same account,
+        calling `/oauth/token` on `~/.codex/auth.json` while Codex Desktop is
+        running, sending a refresh token to an untrusted issuer URL, losing a
+        rotated refresh token when `/wham/usage` retry fails, or marking a 500
+        refresh failure as `已退出`.
+    guards:
+      - Tests/CodexNotchTests/CodexOAuthTokenRefreshTests.swift
+      - Tests/CodexNotchTests/AccountsTests.swift
+      - docs/decisions/070-oauth-token-refresh-on-unauthorized.md
+      - "manual: verify on physical Mac hardware that standby accounts with expired access tokens refresh into live quota without false `已退出`, while genuinely revoked sessions remain `已退出`"
+    supersedes: [ACCOUNTS-SWITCHER-UI-066]
     superseded_by: null
     last_verified_commit: null
 

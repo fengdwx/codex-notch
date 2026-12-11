@@ -124,6 +124,11 @@ struct AccountAuthFreshness: Equatable, Sendable {
     let issuedAt: Date?
     let expiresAt: Date?
 
+    /// Matches OpenAI Codex's proactive refresh schedule (`TOKEN_REFRESH_INTERVAL = 8` days
+    /// and 5-minute access-token expiry buffer).
+    static let proactiveRefreshInterval: TimeInterval = 8 * 86_400
+    static let expiryRefreshBuffer: TimeInterval = 5 * 60
+
     var freshnessDate: Date? {
         [lastRefresh, issuedAt].compactMap { $0 }.max()
     }
@@ -131,6 +136,16 @@ struct AccountAuthFreshness: Equatable, Sendable {
     func isExpired(at now: Date = .now) -> Bool {
         guard let expiresAt else { return false }
         return expiresAt <= now
+    }
+
+    func needsTokenRefresh(at now: Date = .now) -> Bool {
+        if let expiresAt, expiresAt <= now.addingTimeInterval(Self.expiryRefreshBuffer) {
+            return true
+        }
+        if let lastRefresh, now.timeIntervalSince(lastRefresh) >= Self.proactiveRefreshInterval {
+            return true
+        }
+        return false
     }
 
     static func parse(_ data: Data) -> AccountAuthFreshness {
