@@ -3,24 +3,24 @@
     <channel>
         <title>CodexNotch</title>
         <item>
-            <title>2.1.2</title>
-            <pubDate>Thu, 26 Nov 2026 22:10:22 +0800</pubDate>
-            <sparkle:version>29</sparkle:version>
-            <sparkle:shortVersionString>2.1.2</sparkle:shortVersionString>
+            <title>2.1.3</title>
+            <pubDate>Fri, 11 Dec 2026 14:35:11 +0800</pubDate>
+            <sparkle:version>30</sparkle:version>
+            <sparkle:shortVersionString>2.1.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# CodexNotch 2.1.2
+            <description sparkle:format="markdown"><![CDATA[# CodexNotch 2.1.3
 
-CodexNotch 2.1.2 updates the account switcher drawer to show live second-level reset countdowns with unified, restrained typography.
+CodexNotch 2.1.3 fixes false "Signed out" statuses on standby accounts whose short-lived OAuth access tokens expired while their refresh tokens remained valid.
 
-- **Live account reset countdowns:** Replaces static reset clock times and dates in the expanded notch account switcher with live second-level countdowns (`HH:mm:ss` and `Xd HH:mm:ss`), keeping monospaced digits aligned across rows.
-- **Unstarted 5h window cue and semantic hierarchy:** Displays `5h Ready` (`5h 待开始`) alongside the `7d` countdown when a 5-hour window is still at 100%, uses a calm uniform secondary tone for healthy windows, highlights low/exhausted windows (≤ 20%) in soft amber, and marks elapsed reset windows in green.
+- **Automatic OAuth token refresh on HTTP 401:** Standby accounts now exchange their stored refresh token and atomically persist rotated credentials before retrying quota checks, restoring live quota instead of marking idle accounts signed out.
+- **Accurate sign-out detection and safe Codex coordination:** Only accounts with missing, invalid, or permanently rejected refresh tokens are marked as needing re-authentication; transient network/server errors remain stale rather than signed out, concurrent refreshes are deduplicated per account, and CodexNotch avoids racing a running Codex Desktop or CLI session on `~/.codex/auth.json`.
 
 Update from Settings → Check Updates, or download the DMG or ZIP. Existing preferences and saved accounts are preserved.
 
-Downloads are available for Apple Silicon on macOS 14 or later. The app has not been notarized by Apple. See the [installation guide](https://github.com/fengdwx/codex-notch/blob/v2.1.2/README.md#install).
+Downloads are available for Apple Silicon on macOS 14 or later. The app has not been notarized by Apple. See the [installation guide](https://github.com/fengdwx/codex-notch/blob/v2.1.3/README.md#install).
 ]]></description>
-            <enclosure url="https://github.com/fengdwx/codex-notch/releases/download/v2.1.2/CodexNotch-2.1.2-macOS-arm64.zip" length="4842360" type="application/octet-stream" sparkle:edSignature="K1ffzH2JzBsQkw8t3D/s/NUE3N+21iS0P0Diqybpyi1ItzExsAAju1uH9oJBzRNYLWQ8RcCgmT8yhDxL89LYBA=="/>
+            <enclosure url="https://github.com/fengdwx/codex-notch/releases/download/v2.1.3/CodexNotch-2.1.3-macOS-arm64.zip" length="4890677" type="application/octet-stream" sparkle:edSignature="u2OEYYSbVQILPcPl/mI/kYL4hBvFMDVsFQjpdttEPl5QjBFUgLAR3sAg/0agYDY7/s0bbcpQWruOy1Q/zrzRCQ=="/>
         </item>
     </channel>
 </rss>
