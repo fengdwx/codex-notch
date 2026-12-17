@@ -3972,3 +3972,69 @@ contracts:
     supersedes: []
     superseded_by: null
     last_verified_commit: null
+
+  - id: ACCOUNTS-QUICK-ACTIONS-071
+    title: Quick account management actions inside the notch account drawer
+    status: active
+    statement: >-
+      Preserve every layout, hover preview, OAuth token refresh, shared
+      `~/.codex`, `0700`/`0600` vault permission, non-activating `NotchPanel`
+      (`canBecomeKey == false`), non-modal dialog (`QUOTA-RESET-059`), and
+      privacy boundary guarantee in `ACCOUNTS-AUTH-REFRESH-070`. Inside the
+      expanded `AccountSwitchList` drawer, provide a `21pt` toolbar `+` popup
+      menu (`+ 添加` for `< 5` accounts, compact `+` icon capsule for `>= 5`
+      accounts) with browser OAuth sign-in, adopting the current `~/.codex/auth.json`
+      session, non-blocking `NSOpenPanel.begin` `auth.json` import, and opening
+      Settings directly to the Accounts tab. Provide a state-aware per-card
+      right-click context menu overriding the outer notch menu: primary action
+      (`重新登录…` for signed-out/unavailable, `切换到此账号` for standby,
+      `重启 Codex` for active), single-account quota refresh, opening Settings
+      Accounts tab pre-positioned on that account's inline editor, and
+      destructive `删除账号…`. Delete and active-relaunch confirmations reuse
+      the `+36pt` inline card confirmation footer (`AccountCardConfirmation`),
+      deleting only CodexNotch's local vault entry without touching
+      `~/.codex/auth.json` or quitting Codex, while signed-out cards offer a
+      direct prominent `重新登录` action in their inline footer. Browser login
+      and re-authentication from the notch open `IsolatedLoginSheet` in a
+      standalone non-modal `.normal`-level window (`IsolatedLoginWindowPresenter`)
+      so the browser can rise above it during OAuth. `NotchRuntimeCoordinator`
+      observes `NSMenu` tracking synchronously (`queue: nil`) to suspend hover
+      collapse while any notch menu is open and grants a short grace window for
+      menu-triggered inline confirmations. Quick-action feedback reuses the
+      `30pt` status banner with privacy-sanitized error messages that never
+      expose raw paths or tokens.
+    rationale: >-
+      Users managing multiple accounts in the notch drawer need one-step access
+      to add, import, re-authenticate, refresh, and delete accounts without
+      detouring through Settings, while preserving hover stability, non-modal
+      responsiveness, and zero resting height overhead.
+    source: user-requested
+    owner: project-maintainer
+    risk: medium
+    scope:
+      include: [account-drawer-toolbar, account-context-menu, inline-delete-confirmation, standalone-login-window, settings-account-routing, menu-hover-lock]
+      exclude: [inline-notch-text-editing, oauth-token-refresh-semantics, shared-home-switching-protocol, release-publishing]
+    examples:
+      positive: >-
+        Right-clicking a signed-out account shows `重新登录…` at the top and
+        `删除账号…` at the bottom; choosing `删除账号…` keeps the notch open,
+        expands the red `+36pt` inline confirmation footer, and confirming
+        removes only local vault credentials with a transient green banner;
+        clicking toolbar `+` → `网页登录添加…` collapses the notch and opens
+        the standalone `.normal`-level login window.
+      negative: >-
+        Collapsing the notch while a card context menu or `+` menu is open,
+        deleting an account without inline confirmation or deleting
+        `~/.codex/auth.json`, opening a modal `NSAlert`/`NSOpenPanel.runModal()`,
+        floating the OAuth login window permanently above the browser, making
+        `NotchPanel.canBecomeKey == true`, or leaking file paths/tokens in
+        quick-action notices.
+    guards:
+      - Tests/CodexNotchTests/AccountQuickActionsTests.swift
+      - Tests/CodexNotchTests/AccountsTests.swift
+      - Tests/CodexNotchTests/SettingsWindowPresenterTests.swift
+      - docs/decisions/071-account-drawer-quick-actions.md
+      - "manual: verify toolbar `+` menu (`< 5` and `>= 5` accounts), card right-click menu across active/standby/signed-out states, inline delete confirmation, standalone login window browser handoff, and Settings deep-link editing on physical-notch hardware"
+    supersedes: []
+    superseded_by: null
+    last_verified_commit: null

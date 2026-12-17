@@ -13,7 +13,8 @@ final class NotchViewModel: ObservableObject {
     @Published private(set) var isResetScheduleExpanded = false
     @Published private(set) var isAccountDrawerExpanded = false
     @Published private(set) var accountPickerFilter: AccountPickerFilter = .availableFirst
-    @Published private(set) var selectedAccountIDForSwitch: UUID?
+    @Published private(set) var accountCardConfirmation: AccountCardConfirmation?
+    @Published private(set) var accountDrawerNotice: AccountDrawerNotice?
     @Published private(set) var sessionAuthDrift: SessionAuthDrift?
     @Published private(set) var accountsRevision: UInt64 = 0
     @Published var hoveredAccountID: UUID?
@@ -31,10 +32,18 @@ final class NotchViewModel: ObservableObject {
     var onUseResetCredit: (ResetCredit) -> Void
     var onAccountDrawerExpandedChanged: (Bool) -> Void
     var onAccountPickerFilterChanged: (AccountPickerFilter) -> Void
-    var onSelectedAccountForSwitchChanged: (UUID?) -> Void
+    var onAccountCardConfirmationChanged: (AccountCardConfirmation?) -> Void
+    var onRequestMenuAccountCardConfirmation: (AccountCardConfirmation) -> Void
     var onConfirmAccountSwitch: (UUID) -> Void
+    var onConfirmAccountDelete: (UUID) -> Void
     var onRefreshAllAccountQuotas: () -> Void
+    var onRefreshSingleAccountQuota: (UUID) -> Void
+    var onAddAccountByBrowserLogin: () -> Void
+    var onAdoptLocalAccountLogin: () -> Void
+    var onImportAccountAuthFile: () -> Void
+    var onOpenAccountSettings: (UUID?) -> Void
     var onDismissAccountSwitchError: () -> Void
+    var onDismissAccountDrawerNotice: () -> Void
 
     init(
         state: NotchPresentationState = .hidden,
@@ -56,10 +65,18 @@ final class NotchViewModel: ObservableObject {
         onUseResetCredit: @escaping (ResetCredit) -> Void = { _ in },
         onAccountDrawerExpandedChanged: @escaping (Bool) -> Void = { _ in },
         onAccountPickerFilterChanged: @escaping (AccountPickerFilter) -> Void = { _ in },
-        onSelectedAccountForSwitchChanged: @escaping (UUID?) -> Void = { _ in },
+        onAccountCardConfirmationChanged: @escaping (AccountCardConfirmation?) -> Void = { _ in },
+        onRequestMenuAccountCardConfirmation: @escaping (AccountCardConfirmation) -> Void = { _ in },
         onConfirmAccountSwitch: @escaping (UUID) -> Void = { _ in },
+        onConfirmAccountDelete: @escaping (UUID) -> Void = { _ in },
         onRefreshAllAccountQuotas: @escaping () -> Void = {},
-        onDismissAccountSwitchError: @escaping () -> Void = {}
+        onRefreshSingleAccountQuota: @escaping (UUID) -> Void = { _ in },
+        onAddAccountByBrowserLogin: @escaping () -> Void = {},
+        onAdoptLocalAccountLogin: @escaping () -> Void = {},
+        onImportAccountAuthFile: @escaping () -> Void = {},
+        onOpenAccountSettings: @escaping (UUID?) -> Void = { _ in },
+        onDismissAccountSwitchError: @escaping () -> Void = {},
+        onDismissAccountDrawerNotice: @escaping () -> Void = {}
     ) {
         self.state = state
         self.now = now
@@ -78,10 +95,18 @@ final class NotchViewModel: ObservableObject {
         self.onUseResetCredit = onUseResetCredit
         self.onAccountDrawerExpandedChanged = onAccountDrawerExpandedChanged
         self.onAccountPickerFilterChanged = onAccountPickerFilterChanged
-        self.onSelectedAccountForSwitchChanged = onSelectedAccountForSwitchChanged
+        self.onAccountCardConfirmationChanged = onAccountCardConfirmationChanged
+        self.onRequestMenuAccountCardConfirmation = onRequestMenuAccountCardConfirmation
         self.onConfirmAccountSwitch = onConfirmAccountSwitch
+        self.onConfirmAccountDelete = onConfirmAccountDelete
         self.onRefreshAllAccountQuotas = onRefreshAllAccountQuotas
+        self.onRefreshSingleAccountQuota = onRefreshSingleAccountQuota
+        self.onAddAccountByBrowserLogin = onAddAccountByBrowserLogin
+        self.onAdoptLocalAccountLogin = onAdoptLocalAccountLogin
+        self.onImportAccountAuthFile = onImportAccountAuthFile
+        self.onOpenAccountSettings = onOpenAccountSettings
         self.onDismissAccountSwitchError = onDismissAccountSwitchError
+        self.onDismissAccountDrawerNotice = onDismissAccountDrawerNotice
     }
 
     func bumpAccountsRevision() {
@@ -104,7 +129,8 @@ final class NotchViewModel: ObservableObject {
         isResetScheduleExpanded: Bool = false,
         isAccountDrawerExpanded: Bool = false,
         accountPickerFilter: AccountPickerFilter = .availableFirst,
-        selectedAccountIDForSwitch: UUID? = nil,
+        accountCardConfirmation: AccountCardConfirmation? = nil,
+        accountDrawerNotice: AccountDrawerNotice? = nil,
         sessionAuthDrift: SessionAuthDrift? = nil,
         isPointerInside: Bool = false,
         animationsEnabled: Bool = AppAnimationPreference.defaultEnabled,
@@ -122,7 +148,8 @@ final class NotchViewModel: ObservableObject {
             || self.isResetScheduleExpanded != isResetScheduleExpanded
             || self.isAccountDrawerExpanded != isAccountDrawerExpanded
             || self.accountPickerFilter != accountPickerFilter
-            || self.selectedAccountIDForSwitch != selectedAccountIDForSwitch
+            || self.accountCardConfirmation != accountCardConfirmation
+            || self.accountDrawerNotice != accountDrawerNotice
             || self.sessionAuthDrift != sessionAuthDrift
             || self.isPointerInside != isPointerInside
             || self.animationsEnabled != animationsEnabled
@@ -141,7 +168,8 @@ final class NotchViewModel: ObservableObject {
             || self.compactLeadingInset != compactLeadingInset
             || self.isResetScheduleExpanded != isResetScheduleExpanded
             || self.isAccountDrawerExpanded != isAccountDrawerExpanded
-            || self.selectedAccountIDForSwitch != selectedAccountIDForSwitch
+            || self.accountCardConfirmation != accountCardConfirmation
+            || ((wasExpanded || willBeExpanded) && (self.accountDrawerNotice == nil) != (accountDrawerNotice == nil))
             || (self.sessionAuthDrift == nil) != (sessionAuthDrift == nil)
 
         // A content-height reduction must start at the previous full size.
@@ -174,8 +202,11 @@ final class NotchViewModel: ObservableObject {
             if self.accountPickerFilter != accountPickerFilter {
                 self.accountPickerFilter = accountPickerFilter
             }
-            if self.selectedAccountIDForSwitch != selectedAccountIDForSwitch {
-                self.selectedAccountIDForSwitch = selectedAccountIDForSwitch
+            if self.accountCardConfirmation != accountCardConfirmation {
+                self.accountCardConfirmation = accountCardConfirmation
+            }
+            if self.accountDrawerNotice != accountDrawerNotice {
+                self.accountDrawerNotice = accountDrawerNotice
             }
             if self.sessionAuthDrift != sessionAuthDrift {
                 self.sessionAuthDrift = sessionAuthDrift
@@ -421,7 +452,8 @@ struct NotchView: View {
             accountsRevision: model.accountsRevision,
             isAccountDrawerExpanded: model.isAccountDrawerExpanded,
             accountPickerFilter: model.accountPickerFilter,
-            selectedAccountIDForSwitch: model.selectedAccountIDForSwitch,
+            accountCardConfirmation: model.accountCardConfirmation,
+            accountDrawerNotice: model.accountDrawerNotice,
             sessionAuthDrift: model.sessionAuthDrift,
             hoveredAccountID: $model.hoveredAccountID,
             onActivateChatGPT: model.onActivateChatGPT,
@@ -430,10 +462,18 @@ struct NotchView: View {
             onUseResetCredit: model.onUseResetCredit,
             onAccountDrawerExpandedChanged: model.onAccountDrawerExpandedChanged,
             onAccountPickerFilterChanged: model.onAccountPickerFilterChanged,
-            onSelectedAccountForSwitchChanged: model.onSelectedAccountForSwitchChanged,
+            onAccountCardConfirmationChanged: model.onAccountCardConfirmationChanged,
+            onRequestMenuAccountCardConfirmation: model.onRequestMenuAccountCardConfirmation,
             onConfirmAccountSwitch: model.onConfirmAccountSwitch,
+            onConfirmAccountDelete: model.onConfirmAccountDelete,
             onRefreshAllAccountQuotas: model.onRefreshAllAccountQuotas,
+            onRefreshSingleAccountQuota: model.onRefreshSingleAccountQuota,
+            onAddAccountByBrowserLogin: model.onAddAccountByBrowserLogin,
+            onAdoptLocalAccountLogin: model.onAdoptLocalAccountLogin,
+            onImportAccountAuthFile: model.onImportAccountAuthFile,
+            onOpenAccountSettings: model.onOpenAccountSettings,
             onDismissAccountSwitchError: model.onDismissAccountSwitchError,
+            onDismissAccountDrawerNotice: model.onDismissAccountDrawerNotice,
             notchDisplayEnabled: notchDisplayEnabled,
             onNotchDisplayEnabledChanged: { notchDisplayEnabled = $0 }
         )
@@ -1592,7 +1632,8 @@ private struct ExpandedNotchView: View {
     let accountsRevision: UInt64
     let isAccountDrawerExpanded: Bool
     let accountPickerFilter: AccountPickerFilter
-    let selectedAccountIDForSwitch: UUID?
+    let accountCardConfirmation: AccountCardConfirmation?
+    var accountDrawerNotice: AccountDrawerNotice? = nil
     var sessionAuthDrift: SessionAuthDrift? = nil
     @Binding var hoveredAccountID: UUID?
     let onActivateChatGPT: () -> Void
@@ -1601,10 +1642,18 @@ private struct ExpandedNotchView: View {
     let onUseResetCredit: (ResetCredit) -> Void
     let onAccountDrawerExpandedChanged: (Bool) -> Void
     let onAccountPickerFilterChanged: (AccountPickerFilter) -> Void
-    let onSelectedAccountForSwitchChanged: (UUID?) -> Void
+    let onAccountCardConfirmationChanged: (AccountCardConfirmation?) -> Void
+    let onRequestMenuAccountCardConfirmation: (AccountCardConfirmation) -> Void
     let onConfirmAccountSwitch: (UUID) -> Void
+    let onConfirmAccountDelete: (UUID) -> Void
     let onRefreshAllAccountQuotas: () -> Void
+    let onRefreshSingleAccountQuota: (UUID) -> Void
+    let onAddAccountByBrowserLogin: () -> Void
+    let onAdoptLocalAccountLogin: () -> Void
+    let onImportAccountAuthFile: () -> Void
+    let onOpenAccountSettings: (UUID?) -> Void
     let onDismissAccountSwitchError: () -> Void
+    let onDismissAccountDrawerNotice: () -> Void
     let notchDisplayEnabled: Bool
     let onNotchDisplayEnabledChanged: (Bool) -> Void
 
@@ -1615,7 +1664,7 @@ private struct ExpandedNotchView: View {
             accounts: accountsService?.accounts ?? [],
             activeAccountID: accountsService?.activeAccountID,
             hoveredAccountID: hoveredAccountID,
-            selectedAccountIDForSwitch: selectedAccountIDForSwitch,
+            selectedAccountIDForSwitch: accountCardConfirmation?.accountID,
             isDrawerExpanded: isAccountDrawerExpanded
         )
     }
@@ -1666,15 +1715,24 @@ private struct ExpandedNotchView: View {
                     isTaskRunning: !content.sessions.isEmpty,
                     isDrawerExpanded: isAccountDrawerExpanded,
                     pickerFilter: accountPickerFilter,
-                    selectedAccountID: selectedAccountIDForSwitch,
+                    cardConfirmation: accountCardConfirmation,
+                    drawerNotice: accountDrawerNotice,
                     sessionAuthDrift: sessionAuthDrift,
                     hoveredAccountID: $hoveredAccountID,
                     onDrawerExpandedChanged: onAccountDrawerExpandedChanged,
                     onPickerFilterChanged: onAccountPickerFilterChanged,
-                    onSelectedAccountChanged: onSelectedAccountForSwitchChanged,
+                    onCardConfirmationChanged: onAccountCardConfirmationChanged,
+                    onRequestMenuCardConfirmation: onRequestMenuAccountCardConfirmation,
                     onConfirmSwitch: onConfirmAccountSwitch,
+                    onConfirmDelete: onConfirmAccountDelete,
                     onRefreshAll: onRefreshAllAccountQuotas,
-                    onDismissError: onDismissAccountSwitchError
+                    onRefreshAccount: onRefreshSingleAccountQuota,
+                    onAddByBrowserLogin: onAddAccountByBrowserLogin,
+                    onAdoptLocalLogin: onAdoptLocalAccountLogin,
+                    onImportAuthFile: onImportAccountAuthFile,
+                    onOpenAccountSettings: onOpenAccountSettings,
+                    onDismissError: onDismissAccountSwitchError,
+                    onDismissNotice: onDismissAccountDrawerNotice
                 )
             } else if let sessionAuthDrift {
                 StandaloneSessionAuthDriftSection(

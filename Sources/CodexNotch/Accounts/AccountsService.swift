@@ -61,6 +61,7 @@ final class AccountsService: ObservableObject {
     @Published private(set) var switchPhase: AccountSwitchPhase = .idle
     @Published private(set) var recentSwitchCompletedAt: Date?
     @Published private(set) var isRefreshingQuotas = false
+    @Published private(set) var refreshingAccountIDs: Set<UUID> = []
     @Published private(set) var failedQuotaAccountIDs: Set<UUID> = []
     @Published private(set) var isolatedLoginState = IsolatedLoginState()
 
@@ -248,6 +249,88 @@ final class AccountsService: ObservableObject {
         return language.localized(
             chinese: "切换失败，请重试或前往设置检查",
             english: "Switch failed; retry or check Settings"
+        )
+    }
+
+    /// Privacy-safe error copy for quick account actions inside the notch
+    /// drawer. Never exposes raw file paths, URLs, or auth tokens.
+    static func sanitizedQuickActionErrorMessage(
+        for error: Error,
+        language: AppLanguage
+    ) -> String {
+        if let authError = error as? CodexAuthError {
+            switch authError {
+            case .authFileUnavailable:
+                return language.localized(
+                    chinese: "未找到本地 Codex 登录凭据",
+                    english: "No local Codex login found"
+                )
+            case .invalidAuthFormat, .missingAccessToken:
+                return language.localized(
+                    chinese: "本地登录凭据无效，请重新登录",
+                    english: "Invalid local credentials; please sign in again"
+                )
+            }
+        }
+        if let accountError = error as? AccountError {
+            switch accountError {
+            case .accountNotFound:
+                return language.localized(
+                    chinese: "该账号已不存在",
+                    english: "Account no longer exists"
+                )
+            case .invalidAuthFile:
+                return language.localized(
+                    chinese: "凭据文件格式无效",
+                    english: "Invalid auth.json file"
+                )
+            case .authDataMissing:
+                return language.localized(
+                    chinese: "缺少已保存凭据，请重新登录",
+                    english: "Saved credentials missing; please sign in again"
+                )
+            case .launchFailed:
+                return language.localized(
+                    chinese: "重启 Codex 失败，请重试",
+                    english: "Failed to relaunch Codex"
+                )
+            case .externalSessionsRunning(let count):
+                return language.localized(
+                    chinese: "检测到 \(count) 个 Codex CLI/IDE 会话，请先结束它们",
+                    english: "\(count) Codex CLI/IDE session(s) running; end them first"
+                )
+            }
+        }
+        if let usageError = error as? CodexUsageError {
+            switch usageError {
+            case .reauthenticationRequired:
+                return language.localized(
+                    chinese: "该账号已退出，请重新登录",
+                    english: "Account signed out; please sign in again"
+                )
+            case .httpStatus(402), .httpStatus(403):
+                return language.localized(
+                    chinese: "该账号当前不可用",
+                    english: "Account currently unavailable"
+                )
+            default:
+                break
+            }
+        }
+        if let refreshError = error as? CodexTokenRefreshError {
+            switch refreshError {
+            case .missingRefreshToken, .permanent:
+                return language.localized(
+                    chinese: "该账号已退出，请重新登录",
+                    english: "Account signed out; please sign in again"
+                )
+            case .transientHTTPStatus, .invalidResponse, .identityMismatch:
+                break
+            }
+        }
+        return language.localized(
+            chinese: "操作失败，请稍后重试",
+            english: "Action failed; please try again"
         )
     }
 
@@ -439,6 +522,10 @@ final class AccountsService: ObservableObject {
             throw CodexAuthError.authFileUnavailable
         }
         let profile = try importSession(data)
+        if !switchPhase.isSwitching, activeAccountID != profile.id {
+            activeAccountID = profile.id
+            try persist()
+        }
         Task { @MainActor [weak self] in
             try? await self?.refreshQuota(for: profile.id)
         }
@@ -517,6 +604,15 @@ final class AccountsService: ObservableObject {
     func refreshQuota(for id: UUID) async throws {
         guard accounts.contains(where: { $0.id == id }) else {
             throw AccountError.accountNotFound
+        }
+
+        await MainActor.run {
+            _ = refreshingAccountIDs.insert(id)
+        }
+        defer {
+            Task { @MainActor [weak self] in
+                self?.refreshingAccountIDs.remove(id)
+            }
         }
 
         do {
@@ -1012,6 +1108,7 @@ final class AccountsService: ObservableObject {
             activeAccountID = nil
         }
         failedQuotaAccountIDs.remove(id)
+        refreshingAccountIDs.remove(id)
         switch switchPhase {
         case let .switching(targetID) where targetID == id,
              let .failed(targetID?, _) where targetID == id:

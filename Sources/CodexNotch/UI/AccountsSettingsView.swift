@@ -6,6 +6,19 @@ struct AccountsSettingsView: View {
     @ObservedObject var service: AccountsService
     let appLanguage: AppLanguage
     @Binding var isShowingWebLoginSheet: Bool
+    @Binding var pendingEditAccountID: UUID?
+
+    init(
+        service: AccountsService,
+        appLanguage: AppLanguage,
+        isShowingWebLoginSheet: Binding<Bool>,
+        pendingEditAccountID: Binding<UUID?> = .constant(nil)
+    ) {
+        self.service = service
+        self.appLanguage = appLanguage
+        self._isShowingWebLoginSheet = isShowingWebLoginSheet
+        self._pendingEditAccountID = pendingEditAccountID
+    }
 
     @State private var editingAccountID: UUID?
     @State private var editingName = ""
@@ -35,13 +48,22 @@ struct AccountsSettingsView: View {
             if service.accounts.isEmpty {
                 emptyStateCard
             } else {
-                ScrollView(.vertical, showsIndicators: service.accounts.count > 3) {
-                    LazyVStack(spacing: 10) {
-                        ForEach(service.accounts) { account in
-                            accountCard(account)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: service.accounts.count > 3) {
+                        LazyVStack(spacing: 10) {
+                            ForEach(service.accounts) { account in
+                                accountCard(account)
+                                    .id(account.id)
+                            }
                         }
+                        .padding(.vertical, 1)
                     }
-                    .padding(.vertical, 1)
+                    .onAppear {
+                        consumePendingEditRequest(using: proxy)
+                    }
+                    .onChange(of: pendingEditAccountID) { _, _ in
+                        consumePendingEditRequest(using: proxy)
+                    }
                 }
             }
 
@@ -460,6 +482,18 @@ struct AccountsSettingsView: View {
     private func startBrowserLogin() {
         isShowingWebLoginSheet = true
         service.startWebLogin(language: appLanguage)
+    }
+
+    private func consumePendingEditRequest(using proxy: ScrollViewProxy) {
+        guard let targetID = pendingEditAccountID else { return }
+        pendingEditAccountID = nil
+        guard let account = service.account(withID: targetID) else { return }
+        editingName = account.displayName
+        editingNote = account.note ?? ""
+        editingAccountID = account.id
+        withAnimation(.easeInOut(duration: 0.16)) {
+            proxy.scrollTo(account.id, anchor: .center)
+        }
     }
 
     private func toggleInlineEditor(for account: AccountProfile) {

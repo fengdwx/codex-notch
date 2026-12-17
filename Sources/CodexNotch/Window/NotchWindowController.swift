@@ -295,6 +295,12 @@ final class NotchWindowController: NSWindowController {
         panel.orderOut(nil)
     }
 
+    func containsScreenPoint(_ point: NSPoint) -> Bool {
+        guard let panel = window, panel.isVisible else { return false }
+        let frame = lastPreparedTargetFrame ?? panel.frame
+        return frame.contains(point)
+    }
+
     deinit {
         cancelDeferredFrameSettlement()
         if let screenObserver {

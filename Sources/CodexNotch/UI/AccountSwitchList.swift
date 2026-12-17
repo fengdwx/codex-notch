@@ -1,4 +1,43 @@
+import AppKit
 import SwiftUI
+
+enum AccountCardConfirmationMode: Equatable, Sendable {
+    case switchAccount
+    case relaunchActive
+    case deleteAccount
+}
+
+struct AccountCardConfirmation: Equatable, Sendable {
+    let accountID: UUID
+    let mode: AccountCardConfirmationMode
+
+    func applies(
+        toDisplayedAccounts accounts: [AccountProfile],
+        activeAccountID: UUID?
+    ) -> Bool {
+        guard accounts.contains(where: { $0.id == accountID }) else { return false }
+        switch mode {
+        case .switchAccount:
+            return accountID != activeAccountID
+        case .relaunchActive:
+            return accountID == activeAccountID
+        case .deleteAccount:
+            return true
+        }
+    }
+}
+
+struct AccountDrawerNotice: Equatable, Sendable {
+    let id: UUID
+    let message: String
+    let isError: Bool
+
+    init(id: UUID = UUID(), message: String, isError: Bool) {
+        self.id = id
+        self.message = message
+        self.isError = isError
+    }
+}
 
 /// Multi-account switcher embedded below `QuotaWindowsProgressView` inside `ExpandedNotchView`.
 /// Default collapsed state renders only the 36pt Anchor Bar (plus an optional status banner);
@@ -10,15 +49,24 @@ struct AccountSwitchList: View {
     let isTaskRunning: Bool
     let isDrawerExpanded: Bool
     let pickerFilter: AccountPickerFilter
-    let selectedAccountID: UUID?
+    let cardConfirmation: AccountCardConfirmation?
+    var drawerNotice: AccountDrawerNotice? = nil
     var sessionAuthDrift: SessionAuthDrift? = nil
     @Binding var hoveredAccountID: UUID?
     let onDrawerExpandedChanged: (Bool) -> Void
     let onPickerFilterChanged: (AccountPickerFilter) -> Void
-    let onSelectedAccountChanged: (UUID?) -> Void
+    let onCardConfirmationChanged: (AccountCardConfirmation?) -> Void
+    let onRequestMenuCardConfirmation: (AccountCardConfirmation) -> Void
     let onConfirmSwitch: (UUID) -> Void
+    let onConfirmDelete: (UUID) -> Void
     let onRefreshAll: () -> Void
+    let onRefreshAccount: (UUID) -> Void
+    let onAddByBrowserLogin: () -> Void
+    let onAdoptLocalLogin: () -> Void
+    let onImportAuthFile: () -> Void
+    let onOpenAccountSettings: (UUID?) -> Void
     let onDismissError: () -> Void
+    let onDismissNotice: () -> Void
 
     @Environment(\.notchMotionEnabled) private var motionEnabled
 
@@ -33,7 +81,7 @@ struct AccountSwitchList: View {
     private var showsStatusBanner: Bool {
         switch service.switchPhase {
         case .idle:
-            return sessionAuthDrift != nil
+            return drawerNotice != nil || sessionAuthDrift != nil
         case .switching, .failed:
             return true
         }
@@ -66,11 +114,13 @@ struct AccountSwitchList: View {
                 if showsStatusBanner {
                     AccountStatusBannerView(
                         switchPhase: service.switchPhase,
+                        drawerNotice: drawerNotice,
                         sessionAuthDrift: sessionAuthDrift,
                         accountNameLookup: { id in service.account(withID: id)?.shortLabel },
                         language: language,
                         onRetry: onConfirmSwitch,
-                        onDismiss: onDismissError
+                        onDismissError: onDismissError,
+                        onDismissNotice: onDismissNotice
                     )
                     .padding(.top, showsAnchorBar ? NotchExpandedLayout.accountStatusBannerTopSpacing : 0)
                 }
@@ -86,8 +136,9 @@ struct AccountSwitchList: View {
                 }
             }
             .animation(motionEnabled ? .easeInOut(duration: 0.18) : nil, value: isDrawerExpanded)
-            .animation(motionEnabled ? .easeInOut(duration: 0.16) : nil, value: selectedAccountID)
+            .animation(motionEnabled ? .easeInOut(duration: 0.16) : nil, value: cardConfirmation)
             .animation(motionEnabled ? .easeInOut(duration: 0.16) : nil, value: service.switchPhase)
+            .animation(motionEnabled ? .easeInOut(duration: 0.16) : nil, value: drawerNotice)
         }
     }
 
@@ -115,6 +166,10 @@ struct AccountSwitchList: View {
                 now: now,
                 language: language,
                 onSelectFilter: onPickerFilterChanged,
+                onAddByBrowserLogin: onAddByBrowserLogin,
+                onAdoptLocalLogin: onAdoptLocalLogin,
+                onImportAuthFile: onImportAuthFile,
+                onOpenAccountSettings: { onOpenAccountSettings(nil) },
                 onRefreshAll: onRefreshAll
             )
             .padding(.bottom, NotchExpandedLayout.accountDrawerToolbarBottomSpacing)
@@ -134,15 +189,31 @@ struct AccountSwitchList: View {
                     ) {
                         VStack(spacing: NotchExpandedLayout.accountCardSpacing) {
                             ForEach(snapshot.displayedAccounts) { account in
+                                let isActive = account.id == service.activeAccountID
+                                let activeMode: AccountCardConfirmationMode? = {
+                                    guard let cardConfirmation,
+                                          cardConfirmation.accountID == account.id,
+                                          cardConfirmation.applies(
+                                              toDisplayedAccounts: snapshot.displayedAccounts,
+                                              activeAccountID: service.activeAccountID
+                                          ) else {
+                                        return nil
+                                    }
+                                    return cardConfirmation.mode
+                                }()
+                                let isRefreshingThisAccount = service.refreshingAccountIDs.contains(account.id)
+                                    && !service.isRefreshingQuotas
+
                                 AccountDrawerCard(
                                     account: account,
-                                    isActive: account.id == service.activeAccountID,
-                                    isSelected: account.id == selectedAccountID,
+                                    isActive: isActive,
+                                    confirmationMode: activeMode,
                                     isHovered: account.id == hoveredAccountID,
                                     isStale: account.isStaleQuota(
                                         at: now,
                                         failedIDs: service.failedQuotaAccountIDs
                                     ),
+                                    isRefreshingSingle: isRefreshingThisAccount,
                                     isSwitching: service.switchPhase.isSwitching,
                                     isTaskRunning: isTaskRunning,
                                     now: now,
@@ -156,21 +227,54 @@ struct AccountSwitchList: View {
                                     },
                                     onTapRow: {
                                         guard !service.switchPhase.isSwitching else { return }
-                                        guard account.id != service.activeAccountID else {
-                                            if selectedAccountID != nil {
-                                                onSelectedAccountChanged(nil)
+                                        if cardConfirmation?.accountID == account.id {
+                                            onCardConfirmationChanged(nil)
+                                            return
+                                        }
+                                        guard !isActive else {
+                                            if cardConfirmation != nil {
+                                                onCardConfirmationChanged(nil)
                                             }
                                             return
                                         }
-                                        onSelectedAccountChanged(
-                                            selectedAccountID == account.id ? nil : account.id
+                                        onCardConfirmationChanged(
+                                            AccountCardConfirmation(
+                                                accountID: account.id,
+                                                mode: .switchAccount
+                                            )
                                         )
                                     },
                                     onCancelConfirm: {
-                                        onSelectedAccountChanged(nil)
+                                        onCardConfirmationChanged(nil)
                                     },
                                     onConfirmSwitch: {
                                         onConfirmSwitch(account.id)
+                                    },
+                                    onConfirmDelete: {
+                                        onConfirmDelete(account.id)
+                                    },
+                                    onReauthenticate: onAddByBrowserLogin,
+                                    onRequestSwitchFromMenu: {
+                                        onRequestMenuCardConfirmation(
+                                            AccountCardConfirmation(
+                                                accountID: account.id,
+                                                mode: isActive ? .relaunchActive : .switchAccount
+                                            )
+                                        )
+                                    },
+                                    onRefreshAccount: {
+                                        onRefreshAccount(account.id)
+                                    },
+                                    onEditAccount: {
+                                        onOpenAccountSettings(account.id)
+                                    },
+                                    onRequestDeleteFromMenu: {
+                                        onRequestMenuCardConfirmation(
+                                            AccountCardConfirmation(
+                                                accountID: account.id,
+                                                mode: .deleteAccount
+                                            )
+                                        )
                                     }
                                 )
                                 .id(account.id)
@@ -183,14 +287,14 @@ struct AccountSwitchList: View {
                         }
                     }
                     .frame(height: listHeight)
-                    .onChange(of: selectedAccountID) { _, newValue in
-                        guard let newValue else { return }
+                    .onChange(of: cardConfirmation) { _, newValue in
+                        guard let targetID = newValue?.accountID else { return }
                         if motionEnabled {
                             withAnimation(.easeInOut(duration: 0.16)) {
-                                proxy.scrollTo(newValue, anchor: .center)
+                                proxy.scrollTo(targetID, anchor: .center)
                             }
                         } else {
-                            proxy.scrollTo(newValue, anchor: .center)
+                            proxy.scrollTo(targetID, anchor: .center)
                         }
                     }
                 }
@@ -209,10 +313,10 @@ struct AccountSwitchList: View {
         let count = snapshot.displayedAccounts.count
         guard count > 0 else { return NotchExpandedLayout.accountEmptyGuardHeight }
         let visibleCards = min(count, NotchExpandedLayout.maxVisibleAccountCards)
-        let isConfirmingVisible = selectedAccountID != nil
-            && snapshot.displayedAccounts.contains(where: {
-                $0.id == selectedAccountID && $0.id != service.activeAccountID
-            })
+        let isConfirmingVisible = cardConfirmation?.applies(
+            toDisplayedAccounts: snapshot.displayedAccounts,
+            activeAccountID: service.activeAccountID
+        ) ?? false
         return CGFloat(visibleCards) * NotchExpandedLayout.accountCardHeight
             + CGFloat(max(0, visibleCards - 1)) * NotchExpandedLayout.accountCardSpacing
             + (isConfirmingVisible ? NotchExpandedLayout.accountConfirmFooterHeight : 0)
@@ -416,11 +520,13 @@ struct StandaloneSessionAuthDriftSection: View {
 
             AccountStatusBannerView(
                 switchPhase: .idle,
+                drawerNotice: nil,
                 sessionAuthDrift: drift,
                 accountNameLookup: { _ in nil },
                 language: language,
                 onRetry: { _ in },
-                onDismiss: {}
+                onDismissError: {},
+                onDismissNotice: {}
             )
         }
     }
@@ -428,17 +534,41 @@ struct StandaloneSessionAuthDriftSection: View {
 
 private struct AccountStatusBannerView: View {
     let switchPhase: AccountSwitchPhase
+    var drawerNotice: AccountDrawerNotice? = nil
     var sessionAuthDrift: SessionAuthDrift? = nil
     let accountNameLookup: (UUID) -> String?
     let language: AppLanguage
     let onRetry: (UUID) -> Void
-    let onDismiss: () -> Void
+    let onDismissError: () -> Void
+    let onDismissNotice: () -> Void
 
     var body: some View {
         HStack(spacing: 6) {
             switch switchPhase {
             case .idle:
-                if let sessionAuthDrift {
+                if let drawerNotice {
+                    Image(systemName: drawerNotice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(drawerNotice.isError ? NotchPalette.danger : NotchPalette.success)
+                    Text(drawerNotice.message)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(drawerNotice.isError ? NotchPalette.danger : NotchPalette.success)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityLabel(drawerNotice.message)
+                    Spacer(minLength: 4)
+                    if drawerNotice.isError {
+                        Button(action: onDismissNotice) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(NotchPalette.secondaryText)
+                                .frame(width: 20, height: 20)
+                                .background(Color.white.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(NotchButtonStyle())
+                        .accessibilityLabel(language.localized(chinese: "关闭提示", english: "Dismiss notice"))
+                    }
+                } else if let sessionAuthDrift {
                     let message = sessionAuthDrift.bannerText(language: language)
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
@@ -489,7 +619,7 @@ private struct AccountStatusBannerView: View {
                     .buttonStyle(NotchButtonStyle())
                     .accessibilityLabel(language.localized(chinese: "重试切换账号", english: "Retry switch"))
                 }
-                Button(action: onDismiss) {
+                Button(action: onDismissError) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(NotchPalette.secondaryText)
@@ -517,6 +647,9 @@ private struct AccountStatusBannerView: View {
         case .switching:
             return NotchPalette.accent.opacity(0.12)
         case .idle:
+            if let drawerNotice {
+                return (drawerNotice.isError ? NotchPalette.danger : NotchPalette.success).opacity(0.14)
+            }
             return sessionAuthDrift != nil
                 ? NotchPalette.warning.opacity(0.14)
                 : NotchPalette.accent.opacity(0.12)
@@ -530,6 +663,9 @@ private struct AccountStatusBannerView: View {
         case .switching:
             return NotchPalette.accent.opacity(0.28)
         case .idle:
+            if let drawerNotice {
+                return (drawerNotice.isError ? NotchPalette.danger : NotchPalette.success).opacity(0.32)
+            }
             return sessionAuthDrift != nil
                 ? NotchPalette.warning.opacity(0.34)
                 : NotchPalette.accent.opacity(0.28)
@@ -545,6 +681,10 @@ private struct AccountDrawerToolbar: View {
     let now: Date
     let language: AppLanguage
     let onSelectFilter: (AccountPickerFilter) -> Void
+    let onAddByBrowserLogin: () -> Void
+    let onAdoptLocalLogin: () -> Void
+    let onImportAuthFile: () -> Void
+    let onOpenAccountSettings: () -> Void
     let onRefreshAll: () -> Void
 
     private var showsFilterPills: Bool {
@@ -605,6 +745,16 @@ private struct AccountDrawerToolbar: View {
                     .monospacedDigit()
             }
 
+            AccountAddMenuButton(
+                showsCompactIconOnly: showsFilterPills,
+                isDisabled: isSwitching,
+                language: language,
+                onAddByBrowserLogin: onAddByBrowserLogin,
+                onAdoptLocalLogin: onAdoptLocalLogin,
+                onImportAuthFile: onImportAuthFile,
+                onOpenAccountSettings: onOpenAccountSettings
+            )
+
             Button(action: onRefreshAll) {
                 HStack(spacing: 3) {
                     if isRefreshing {
@@ -635,6 +785,122 @@ private struct AccountDrawerToolbar: View {
             .accessibilityLabel(language.localized(chinese: "刷新全部账号额度", english: "Refresh all account quotas"))
         }
         .frame(height: NotchExpandedLayout.accountDrawerToolbarHeight)
+    }
+}
+
+@MainActor
+private final class NotchMenuActionDispatcher: NSObject {
+    static let shared = NotchMenuActionDispatcher()
+
+    @objc func invoke(_ sender: NSMenuItem) {
+        (sender.representedObject as? () -> Void)?()
+    }
+}
+
+private struct NotchMenuAnchorRepresentable: NSViewRepresentable {
+    @Binding var anchorView: NSView?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            if anchorView !== view {
+                anchorView = view
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if anchorView !== nsView {
+            DispatchQueue.main.async {
+                anchorView = nsView
+            }
+        }
+    }
+}
+
+private struct AccountAddMenuButton: View {
+    let showsCompactIconOnly: Bool
+    let isDisabled: Bool
+    let language: AppLanguage
+    let onAddByBrowserLogin: () -> Void
+    let onAdoptLocalLogin: () -> Void
+    let onImportAuthFile: () -> Void
+    let onOpenAccountSettings: () -> Void
+
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button(action: presentMenu) {
+            HStack(spacing: 3) {
+                Image(systemName: "plus")
+                    .font(.system(size: 9.5, weight: .semibold))
+                if !showsCompactIconOnly {
+                    Text(language.localized(chinese: "添加", english: "Add"))
+                        .font(.system(size: 10, weight: .medium))
+                }
+            }
+            .foregroundStyle(NotchPalette.secondaryText)
+            .padding(.horizontal, showsCompactIconOnly ? 6.5 : 7)
+            .frame(height: 21)
+            .background(Color.white.opacity(0.05), in: Capsule())
+            .background(NotchMenuAnchorRepresentable(anchorView: $anchorView))
+        }
+        .buttonStyle(NotchButtonStyle())
+        .disabled(isDisabled)
+        .accessibilityLabel(language.localized(chinese: "新增或导入账号", english: "Add or import account"))
+    }
+
+    private func presentMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(makeItem(
+            title: language.localized(chinese: "网页登录添加…", english: "Sign in with browser…"),
+            symbolName: "globe",
+            action: onAddByBrowserLogin
+        ))
+        menu.addItem(makeItem(
+            title: language.localized(chinese: "导入当前本地登录", english: "Adopt local login"),
+            symbolName: "desktopcomputer",
+            action: onAdoptLocalLogin
+        ))
+        menu.addItem(makeItem(
+            title: language.localized(chinese: "导入 auth.json 文件…", english: "Import auth.json…"),
+            symbolName: "doc",
+            action: onImportAuthFile
+        ))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeItem(
+            title: language.localized(chinese: "管理全部账号…", english: "Manage accounts…"),
+            symbolName: "gearshape",
+            action: onOpenAccountSettings
+        ))
+
+        if let anchorView, anchorView.window != nil {
+            let origin = NSPoint(
+                x: 0,
+                y: anchorView.isFlipped ? anchorView.bounds.maxY + 4 : -4
+            )
+            menu.popUp(positioning: nil, at: origin, in: anchorView)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+
+    private func makeItem(
+        title: String,
+        symbolName: String,
+        action: @escaping () -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: title,
+            action: #selector(NotchMenuActionDispatcher.invoke(_:)),
+            keyEquivalent: ""
+        )
+        item.target = NotchMenuActionDispatcher.shared
+        item.representedObject = action
+        item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        return item
     }
 }
 
@@ -696,9 +962,10 @@ private struct AccountEmptyFilterGuard: View {
 private struct AccountDrawerCard: View {
     let account: AccountProfile
     let isActive: Bool
-    let isSelected: Bool
+    let confirmationMode: AccountCardConfirmationMode?
     let isHovered: Bool
     let isStale: Bool
+    let isRefreshingSingle: Bool
     let isSwitching: Bool
     let isTaskRunning: Bool
     let now: Date
@@ -707,6 +974,12 @@ private struct AccountDrawerCard: View {
     let onTapRow: () -> Void
     let onCancelConfirm: () -> Void
     let onConfirmSwitch: () -> Void
+    let onConfirmDelete: () -> Void
+    let onReauthenticate: () -> Void
+    let onRequestSwitchFromMenu: () -> Void
+    let onRefreshAccount: () -> Void
+    let onEditAccount: () -> Void
+    let onRequestDeleteFromMenu: () -> Void
 
     private var availabilityStatus: AccountAvailabilityStatus {
         account.resolvedAvailabilityStatus
@@ -716,26 +989,40 @@ private struct AccountDrawerCard: View {
         availabilityStatus == .available
     }
 
-    private var confirmWarningStyle: AccountConfirmWarningStyle {
-        if availabilityStatus != .available {
-            return .unusableAccount(availabilityStatus, interruptsTask: isTaskRunning)
+    private var confirmStyle: AccountConfirmFooterStyle? {
+        guard let confirmationMode else { return nil }
+        switch confirmationMode {
+        case .switchAccount:
+            if availabilityStatus != .available {
+                return .unusableAccount(availabilityStatus, interruptsTask: isTaskRunning)
+            }
+            return isTaskRunning ? .interruptRunning(isRelaunchActive: false) : .switchNormal
+        case .relaunchActive:
+            return isTaskRunning ? .interruptRunning(isRelaunchActive: true) : .relaunchActive
+        case .deleteAccount:
+            return .deleteAccount(accountLabel: account.shortLabel, isActive: isActive)
         }
-        return isTaskRunning ? .interruptRunning : .normal
     }
 
     private var subtitle: String {
         account.subtitleText
     }
 
+    private var confirmationAccentColor: Color? {
+        guard let confirmationMode else { return nil }
+        switch confirmationMode {
+        case .deleteAccount:
+            return NotchPalette.danger
+        case .switchAccount:
+            if !isUsable { return NotchPalette.danger }
+            return isTaskRunning ? NotchPalette.warning : NotchPalette.accent
+        case .relaunchActive:
+            return isTaskRunning ? NotchPalette.warning : NotchPalette.accent
+        }
+    }
+
     private var cardBackground: Color {
-        if isSelected && !isActive {
-            let accentColor: Color = if !isUsable {
-                NotchPalette.danger
-            } else if isTaskRunning {
-                NotchPalette.warning
-            } else {
-                NotchPalette.accent
-            }
+        if let accentColor = confirmationAccentColor {
             return accentColor.opacity(0.11)
         }
         if isActive {
@@ -748,14 +1035,7 @@ private struct AccountDrawerCard: View {
     }
 
     private var cardBorder: Color {
-        if isSelected && !isActive {
-            let accentColor: Color = if !isUsable {
-                NotchPalette.danger
-            } else if isTaskRunning {
-                NotchPalette.warning
-            } else {
-                NotchPalette.accent
-            }
+        if let accentColor = confirmationAccentColor {
             return accentColor.opacity(0.42)
         }
         if isActive {
@@ -822,13 +1102,25 @@ private struct AccountDrawerCard: View {
 
                     Spacer(minLength: 4)
 
-                    AccountQuotaSummaryView(
-                        quota: account.quota,
-                        availabilityStatus: availabilityStatus,
-                        now: now,
-                        language: language
-                    )
-                    .fixedSize(horizontal: true, vertical: false)
+                    if isRefreshingSingle {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.68)
+                            Text(language.localized(chinese: "刷新中…", english: "Syncing…"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(NotchPalette.secondaryText)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        AccountQuotaSummaryView(
+                            quota: account.quota,
+                            availabilityStatus: availabilityStatus,
+                            now: now,
+                            language: language
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity)
@@ -839,13 +1131,21 @@ private struct AccountDrawerCard: View {
             .disabled(isSwitching)
             .accessibilityLabel(accessibilityLabel)
 
-            if isSelected, !isActive {
+            if let confirmStyle {
                 AccountConfirmFooter(
-                    warningStyle: confirmWarningStyle,
+                    style: confirmStyle,
                     isSwitching: isSwitching,
                     language: language,
                     onCancel: onCancelConfirm,
-                    onConfirm: onConfirmSwitch
+                    onConfirm: {
+                        switch confirmationMode {
+                        case .deleteAccount:
+                            onConfirmDelete()
+                        case .switchAccount, .relaunchActive, .none:
+                            onConfirmSwitch()
+                        }
+                    },
+                    onReauthenticate: onReauthenticate
                 )
             }
         }
@@ -855,6 +1155,65 @@ private struct AccountDrawerCard: View {
                 .stroke(cardBorder, lineWidth: 0.6)
         }
         .onHover(perform: onHoverChanged)
+        .contextMenu {
+            accountContextMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private var accountContextMenuItems: some View {
+        if !isUsable {
+            Button(action: onReauthenticate) {
+                Label(
+                    language.localized(chinese: "重新登录…", english: "Sign in again…"),
+                    systemImage: "globe"
+                )
+            }
+            .disabled(isSwitching)
+        } else if isActive {
+            Button(action: onRequestSwitchFromMenu) {
+                Label(
+                    language.localized(chinese: "重启 Codex", english: "Relaunch Codex"),
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
+            }
+            .disabled(isSwitching)
+        } else {
+            Button(action: onRequestSwitchFromMenu) {
+                Label(
+                    language.localized(chinese: "切换到此账号", english: "Switch to account"),
+                    systemImage: "arrow.left.arrow.right"
+                )
+            }
+            .disabled(isSwitching)
+        }
+
+        Button(action: onRefreshAccount) {
+            Label(
+                language.localized(chinese: "刷新此账号额度", english: "Refresh quota"),
+                systemImage: "arrow.clockwise"
+            )
+        }
+        .disabled(isSwitching || isRefreshingSingle)
+
+        Divider()
+
+        Button(action: onEditAccount) {
+            Label(
+                language.localized(chinese: "编辑名称与备注…", english: "Edit name & note…"),
+                systemImage: "pencil"
+            )
+        }
+
+        Divider()
+
+        Button(role: .destructive, action: onRequestDeleteFromMenu) {
+            Label(
+                language.localized(chinese: "删除账号…", english: "Delete account…"),
+                systemImage: "trash"
+            )
+        }
+        .disabled(isSwitching)
     }
 
     private var accessibilityLabel: String {
@@ -890,48 +1249,64 @@ private struct AccountDrawerCard: View {
     }
 }
 
-private enum AccountConfirmWarningStyle {
-    case normal
-    case interruptRunning
+private enum AccountConfirmFooterStyle {
+    case switchNormal
+    case relaunchActive
+    case interruptRunning(isRelaunchActive: Bool)
     case unusableAccount(AccountAvailabilityStatus, interruptsTask: Bool)
+    case deleteAccount(accountLabel: String, isActive: Bool)
 }
 
 private struct AccountConfirmFooter: View {
-    let warningStyle: AccountConfirmWarningStyle
+    let style: AccountConfirmFooterStyle
     let isSwitching: Bool
     let language: AppLanguage
     let onCancel: () -> Void
     let onConfirm: () -> Void
+    let onReauthenticate: () -> Void
 
     private var cueColor: Color {
-        switch warningStyle {
-        case .normal:
+        switch style {
+        case .switchNormal, .relaunchActive:
             return NotchPalette.accent
         case .interruptRunning:
             return NotchPalette.warning
-        case .unusableAccount:
+        case .unusableAccount, .deleteAccount:
             return NotchPalette.danger
         }
     }
 
+    private var showsInlineReauthAction: Bool {
+        if case let .unusableAccount(status, _) = style {
+            return status == .reauthRequired
+        }
+        return false
+    }
+
     private var messageText: String {
-        switch warningStyle {
-        case .normal:
+        switch style {
+        case .switchNormal:
             return language.localized(chinese: "重启 Codex 并切换至此账号", english: "Relaunch Codex & switch")
+        case .relaunchActive:
+            return language.localized(chinese: "使用当前账号重启 Codex", english: "Relaunch Codex with active account")
         case .interruptRunning:
             return language.localized(chinese: "⚠ 运行中任务将被中断并重启", english: "⚠ Running tasks will be interrupted")
         case let .unusableAccount(status, interruptsTask):
             if interruptsTask {
                 return language.localized(
-                    chinese: "⚠ 该账号已退出/不可用且会中断任务",
-                    english: "⚠ Account unusable & interrupts tasks"
+                    chinese: status == .reauthRequired
+                        ? "⚠ 已退出，切换会中断任务"
+                        : "⚠ 不可用且会中断任务",
+                    english: status == .reauthRequired
+                        ? "⚠ Signed out · stops task"
+                        : "⚠ Unavailable · stops task"
                 )
             }
             switch status {
             case .reauthRequired, .available:
                 return language.localized(
-                    chinese: "⚠ 该账号已退出，切换后需在 Codex 重登",
-                    english: "⚠ Signed out — re-login needed in Codex"
+                    chinese: "⚠ 已退出，建议重新登录",
+                    english: "⚠ Signed out"
                 )
             case .unavailable:
                 return language.localized(
@@ -939,25 +1314,44 @@ private struct AccountConfirmFooter: View {
                     english: "⚠ Account unavailable — switch anyway?"
                 )
             }
+        case let .deleteAccount(accountLabel, isActive):
+            if isActive {
+                return language.localized(
+                    chinese: "删除本地凭据（不退出当前 Codex）",
+                    english: "Remove local creds (keeps Codex running)"
+                )
+            }
+            return language.localized(
+                chinese: "删除「\(accountLabel)」本地凭据？",
+                english: "Remove creds for \(accountLabel)?"
+            )
         }
     }
 
     private var confirmTitle: String {
-        switch warningStyle {
-        case .normal:
+        switch style {
+        case .switchNormal:
             return language.localized(chinese: "确认切换", english: "Confirm")
-        case .interruptRunning:
-            return language.localized(chinese: "中断并切换", english: "Interrupt & switch")
+        case .relaunchActive:
+            return language.localized(chinese: "确认重启", english: "Relaunch")
+        case let .interruptRunning(isRelaunchActive):
+            return isRelaunchActive
+                ? language.localized(chinese: "中断并重启", english: "Interrupt & relaunch")
+                : language.localized(chinese: "中断并切换", english: "Interrupt & switch")
         case .unusableAccount:
-            return language.localized(chinese: "仍要切换", english: "Switch anyway")
+            return showsInlineReauthAction
+                ? language.localized(chinese: "仍要切换", english: "Switch")
+                : language.localized(chinese: "仍要切换", english: "Switch anyway")
+        case .deleteAccount:
+            return language.localized(chinese: "确认删除", english: "Delete")
         }
     }
 
     private var confirmTextColor: Color {
-        switch warningStyle {
+        switch style {
         case .interruptRunning:
             return Color.black
-        case .normal, .unusableAccount:
+        case .switchNormal, .relaunchActive, .unusableAccount, .deleteAccount:
             return Color.white
         }
     }
@@ -974,10 +1368,10 @@ private struct AccountConfirmFooter: View {
                     .frame(width: 5, height: 5)
 
                 Text(messageText)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(cueColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(cueColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 4)
 
@@ -992,16 +1386,43 @@ private struct AccountConfirmFooter: View {
                 .buttonStyle(NotchButtonStyle())
                 .disabled(isSwitching)
 
-                Button(action: onConfirm) {
-                    Text(confirmTitle)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(confirmTextColor)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(cueColor, in: Capsule())
+                if showsInlineReauthAction {
+                    Button(action: onConfirm) {
+                        Text(confirmTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(NotchPalette.danger)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(NotchPalette.danger.opacity(0.16), in: Capsule())
+                            .overlay {
+                                Capsule().stroke(NotchPalette.danger.opacity(0.32), lineWidth: 0.5)
+                            }
+                    }
+                    .buttonStyle(NotchButtonStyle())
+                    .disabled(isSwitching)
+
+                    Button(action: onReauthenticate) {
+                        Text(language.localized(chinese: "重新登录", english: "Sign in"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                            .background(NotchPalette.accent, in: Capsule())
+                    }
+                    .buttonStyle(NotchButtonStyle())
+                    .disabled(isSwitching)
+                } else {
+                    Button(action: onConfirm) {
+                        Text(confirmTitle)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(confirmTextColor)
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                            .background(cueColor, in: Capsule())
+                    }
+                    .buttonStyle(NotchButtonStyle())
+                    .disabled(isSwitching)
                 }
-                .buttonStyle(NotchButtonStyle())
-                .disabled(isSwitching)
             }
             .padding(.horizontal, 8)
             .frame(height: NotchExpandedLayout.accountConfirmFooterHeight - 0.5)

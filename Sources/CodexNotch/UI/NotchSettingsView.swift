@@ -25,9 +25,9 @@ struct NotchSettingsView: View {
     @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
     @ObservedObject private var accountsService: AccountsService
+    @StateObject private var navigationModel: SettingsNavigationModel
     private let appVersionOverride: AppVersion?
 
-    @State private var selectedTab: SettingsTab
     @State private var hoveredTab: SettingsTab?
     @State private var isFooterHovered = false
     @State private var isUpdateFooterHovered = false
@@ -38,11 +38,18 @@ struct NotchSettingsView: View {
     init(
         initialTab: SettingsTab = .general,
         accountsService: AccountsService = .shared,
-        appVersion: AppVersion? = nil
+        appVersion: AppVersion? = nil,
+        navigationModel: SettingsNavigationModel? = nil
     ) {
         self.accountsService = accountsService
         self.appVersionOverride = appVersion
-        _selectedTab = State(initialValue: initialTab)
+        _navigationModel = StateObject(
+            wrappedValue: navigationModel ?? SettingsNavigationModel(selectedTab: initialTab)
+        )
+    }
+
+    private var selectedTab: SettingsTab {
+        navigationModel.selectedTab
     }
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -198,7 +205,7 @@ struct NotchSettingsView: View {
 
         return Button {
             withAnimation(.easeInOut(duration: 0.14)) {
-                selectedTab = tab
+                navigationModel.selectedTab = tab
             }
         } label: {
             HStack(spacing: 9) {
@@ -947,7 +954,8 @@ struct NotchSettingsView: View {
         AccountsSettingsView(
             service: accountsService,
             appLanguage: appLanguage,
-            isShowingWebLoginSheet: $isShowingWebLoginSheet
+            isShowingWebLoginSheet: $isShowingWebLoginSheet,
+            pendingEditAccountID: $navigationModel.pendingEditAccountID
         )
     }
 

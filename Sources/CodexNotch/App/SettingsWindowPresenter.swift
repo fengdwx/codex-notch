@@ -1,6 +1,41 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+final class SettingsNavigationModel: ObservableObject {
+    static let shared = SettingsNavigationModel()
+
+    @Published var selectedTab: NotchSettingsView.SettingsTab = .general
+    @Published var pendingEditAccountID: UUID?
+
+    init(
+        selectedTab: NotchSettingsView.SettingsTab = .general,
+        pendingEditAccountID: UUID? = nil
+    ) {
+        self.selectedTab = selectedTab
+        self.pendingEditAccountID = pendingEditAccountID
+    }
+
+    func navigate(
+        to tab: NotchSettingsView.SettingsTab,
+        editingAccountID: UUID? = nil
+    ) {
+        selectedTab = tab
+        pendingEditAccountID = editingAccountID
+    }
+
+    func consumePendingEditAccountID() -> UUID? {
+        let id = pendingEditAccountID
+        pendingEditAccountID = nil
+        return id
+    }
+
+    func resetForTesting() {
+        selectedTab = .general
+        pendingEditAccountID = nil
+    }
+}
+
 enum SettingsWindowPresenter {
     private static let swiftUISettingsWindowIdentifier = "com_apple_SwiftUI_Settings_window"
     private static let nativeSettingsWindowIdentifier = "com.david.codexnotch.settings.window"
@@ -43,6 +78,18 @@ enum SettingsWindowPresenter {
     }
 
     @MainActor
+    static func showNativeSettings(
+        tab: NotchSettingsView.SettingsTab,
+        editingAccountID: UUID? = nil
+    ) {
+        SettingsNavigationModel.shared.navigate(
+            to: tab,
+            editingAccountID: editingAccountID
+        )
+        showNativeSettings()
+    }
+
+    @MainActor
     @discardableResult
     static func createNativeSettingsWindow() -> NSWindow {
         if let existing = ownedSettingsWindow {
@@ -53,7 +100,9 @@ enum SettingsWindowPresenter {
             width: NotchSettingsLayout.windowWidth,
             height: NotchSettingsLayout.windowHeight
         )
-        let hostingController = NSHostingController(rootView: NotchSettingsView())
+        let hostingController = NSHostingController(
+            rootView: NotchSettingsView(navigationModel: .shared)
+        )
         hostingController.sizingOptions = []
         hostingController.safeAreaRegions = []
 
@@ -124,6 +173,7 @@ enum SettingsWindowPresenter {
             owned.close()
         }
         ownedSettingsWindow = nil
+        SettingsNavigationModel.shared.resetForTesting()
     }
 
     @MainActor

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 
 struct CodexHomeLocator {
     static func home(
@@ -23,6 +24,9 @@ final class NotchRuntimeCoordinator {
     static let titleRefreshInterval: TimeInterval = 15
     static let hoverExpandDelay: TimeInterval = 0.18
     static let hoverCollapseDelay: TimeInterval = 0.12
+    static let menuConfirmationGraceDelay: TimeInterval = 1.8
+    static let menuActionGraceDelay: TimeInterval = 1.0
+    static let accountNoticeAutoDismissDelay: TimeInterval = 2.8
 
     private let windowController: NotchWindowController
     private let frontmostMonitor: FrontmostAppMonitor
@@ -38,6 +42,11 @@ final class NotchRuntimeCoordinator {
     private let codexAppLaunchDateProvider: () -> Date?
     private let userDefaults: UserDefaults
     private let viewModel: NotchViewModel
+    private let notificationCenter: NotificationCenter
+    private let screenMouseLocationProvider: () -> NSPoint
+    private let presentBrowserLoginHandler: (AccountsService, AppLanguage) -> Void
+    private let openSettingsHandler: (NotchSettingsView.SettingsTab, UUID?) -> Void
+    private let openAuthFilePanelHandler: (@escaping (URL?) -> Void) -> Void
     private let titleReadQueue = DispatchQueue(
         label: "com.david.codexnotch.thread-title-read",
         qos: .utility
@@ -76,13 +85,19 @@ final class NotchRuntimeCoordinator {
     private var usageRequestID: UUID?
     private var hoverExpandWorkItem: DispatchWorkItem?
     private var hoverCollapseWorkItem: DispatchWorkItem?
+    private var menuBeginObserver: NSObjectProtocol?
+    private var menuEndObserver: NSObjectProtocol?
+    private var isMenuTracking = false
+    private var pendingMenuGraceDelay: TimeInterval?
     private var preferencesObserver: NSObjectProtocol?
     private var lastObservedPreferences: NotchRuntimePreferences?
     private var visibilityShortcut: NotchVisibilityShortcut?
     private var accountsCancellables: Set<AnyCancellable> = []
     private var accountRenderScheduled = false
     private var isAccountDrawerExpanded = false
-    private var selectedAccountIDForSwitch: UUID?
+    private var accountCardConfirmation: AccountCardConfirmation?
+    private var accountDrawerNotice: AccountDrawerNotice?
+    private var accountDrawerNoticeDismissTask: Task<Void, Never>?
     private lazy var accountPickerFilter: AccountPickerFilter = AccountPickerFilter.read(from: userDefaults)
 
     init(
@@ -103,7 +118,12 @@ final class NotchRuntimeCoordinator {
         userDefaults: UserDefaults = .standard,
         viewModel: NotchViewModel = NotchViewModel(),
         resetDialogs: ResetCreditDialogPresenter = ResetCreditDialogPresenter(),
-        accountsService: AccountsService? = nil
+        accountsService: AccountsService? = nil,
+        notificationCenter: NotificationCenter = .default,
+        screenMouseLocationProvider: @escaping () -> NSPoint = { NSEvent.mouseLocation },
+        presentBrowserLoginHandler: ((AccountsService, AppLanguage) -> Void)? = nil,
+        openSettingsHandler: ((NotchSettingsView.SettingsTab, UUID?) -> Void)? = nil,
+        openAuthFilePanelHandler: ((@escaping (URL?) -> Void) -> Void)? = nil
     ) {
         self.windowController = windowController
         self.frontmostMonitor = frontmostMonitor
@@ -118,6 +138,37 @@ final class NotchRuntimeCoordinator {
         self.viewModel = viewModel
         self.resetDialogs = resetDialogs
         self.accountsService = accountsService
+        self.notificationCenter = notificationCenter
+        self.screenMouseLocationProvider = screenMouseLocationProvider
+        self.presentBrowserLoginHandler = presentBrowserLoginHandler ?? { service, language in
+            MainActor.assumeIsolated {
+                IsolatedLoginWindowPresenter.shared.present(
+                    service: service,
+                    language: language
+                )
+            }
+        }
+        self.openSettingsHandler = openSettingsHandler ?? { tab, editingAccountID in
+            MainActor.assumeIsolated {
+                SettingsWindowPresenter.showNativeSettings(
+                    tab: tab,
+                    editingAccountID: editingAccountID
+                )
+            }
+        }
+        self.openAuthFilePanelHandler = openAuthFilePanelHandler ?? { completion in
+            MainActor.assumeIsolated {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [.json]
+                panel.allowsMultipleSelection = false
+                panel.canChooseDirectories = false
+                panel.level = .normal
+                NSApp.activate(ignoringOtherApps: true)
+                panel.begin { response in
+                    completion(response == .OK ? panel.url : nil)
+                }
+            }
+        }
 
         let codexHome = accountsService?.activeHomeURL ?? authReader.rootDirectory
         self.threadTitleReader = threadTitleReader ?? CodexThreadTitleReader(codexHomeURL: codexHome)
@@ -139,6 +190,7 @@ final class NotchRuntimeCoordinator {
         sessionObservationGeneration = UUID()
         let observationGeneration = sessionObservationGeneration
         observePreferenceChanges()
+        observeMenuTracking()
         visibilityShortcut = NotchVisibilityShortcut { [weak self] in
             self?.toggleNotchDisplay()
         }
@@ -165,17 +217,41 @@ final class NotchRuntimeCoordinator {
         viewModel.onAccountPickerFilterChanged = { [weak self] filter in
             self?.setAccountPickerFilter(filter)
         }
-        viewModel.onSelectedAccountForSwitchChanged = { [weak self] id in
-            self?.setSelectedAccountForSwitch(id)
+        viewModel.onAccountCardConfirmationChanged = { [weak self] confirmation in
+            self?.setAccountCardConfirmation(confirmation, fromMenu: false)
+        }
+        viewModel.onRequestMenuAccountCardConfirmation = { [weak self] confirmation in
+            self?.setAccountCardConfirmation(confirmation, fromMenu: true)
         }
         viewModel.onConfirmAccountSwitch = { [weak self] id in
             self?.confirmAccountSwitch(id)
         }
+        viewModel.onConfirmAccountDelete = { [weak self] id in
+            self?.confirmAccountDelete(id)
+        }
         viewModel.onRefreshAllAccountQuotas = { [weak self] in
             self?.refreshAllAccountQuotas()
         }
+        viewModel.onRefreshSingleAccountQuota = { [weak self] id in
+            self?.refreshSingleAccountQuota(id)
+        }
+        viewModel.onAddAccountByBrowserLogin = { [weak self] in
+            self?.addAccountByBrowserLogin()
+        }
+        viewModel.onAdoptLocalAccountLogin = { [weak self] in
+            self?.adoptLocalAccountLogin()
+        }
+        viewModel.onImportAccountAuthFile = { [weak self] in
+            self?.importAccountAuthFile()
+        }
+        viewModel.onOpenAccountSettings = { [weak self] accountID in
+            self?.openAccountSettings(editingAccountID: accountID)
+        }
         viewModel.onDismissAccountSwitchError = { [weak self] in
             self?.dismissAccountSwitchError()
+        }
+        viewModel.onDismissAccountDrawerNotice = { [weak self] in
+            self?.dismissAccountDrawerNotice()
         }
         observeAccountsService()
 
@@ -304,14 +380,20 @@ final class NotchRuntimeCoordinator {
         hoverExpandWorkItem = nil
         hoverCollapseWorkItem?.cancel()
         hoverCollapseWorkItem = nil
+        accountDrawerNoticeDismissTask?.cancel()
+        accountDrawerNoticeDismissTask = nil
         visibilityShortcut = nil
         stopObservingPreferenceChanges()
+        stopObservingMenuTracking()
         accountsCancellables.removeAll()
         isPointerInside = false
         isHovered = false
+        isMenuTracking = false
+        pendingMenuGraceDelay = nil
         isResetScheduleExpanded = false
         isAccountDrawerExpanded = false
-        selectedAccountIDForSwitch = nil
+        accountCardConfirmation = nil
+        accountDrawerNotice = nil
         viewModel.hoveredAccountID = nil
 
         frontmostMonitor.stop()
@@ -331,9 +413,11 @@ final class NotchRuntimeCoordinator {
         resetTask?.cancel()
         hoverExpandWorkItem?.cancel()
         hoverCollapseWorkItem?.cancel()
+        accountDrawerNoticeDismissTask?.cancel()
         visibilityShortcut = nil
         accountsCancellables.removeAll()
         stopObservingPreferenceChanges()
+        stopObservingMenuTracking()
         frontmostMonitor.stop()
         rolloutMonitor.stop()
     }
@@ -739,6 +823,7 @@ final class NotchRuntimeCoordinator {
         if hovered {
             hoverCollapseWorkItem?.cancel()
             hoverCollapseWorkItem = nil
+            pendingMenuGraceDelay = nil
             checkSharedAuthFileChangeIfNeeded()
             if sessionAuthDrift != nil, recomputeSessionAuthDrift() {
                 render()
@@ -762,11 +847,24 @@ final class NotchRuntimeCoordinator {
 
         hoverExpandWorkItem?.cancel()
         hoverExpandWorkItem = nil
-        guard isHovered else { return }
+        guard isHovered, !isMenuTracking else { return }
+        scheduleHoverCollapse(after: Self.hoverCollapseDelay, recheckPointerBeforeCollapse: false)
+    }
+
+    private func scheduleHoverCollapse(
+        after delay: TimeInterval,
+        recheckPointerBeforeCollapse: Bool
+    ) {
+        hoverCollapseWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.hoverCollapseWorkItem = nil
-            guard self.isHovered, !self.isPointerInside else { return }
+            guard self.isHovered, !self.isPointerInside, !self.isMenuTracking else { return }
+            if recheckPointerBeforeCollapse,
+               self.windowController.containsScreenPoint(self.screenMouseLocationProvider()) {
+                self.isPointerInside = true
+                return
+            }
             self.isHovered = false
             self.isResetScheduleExpanded = false
             self.clearAccountDrawerInteractionState()
@@ -774,9 +872,93 @@ final class NotchRuntimeCoordinator {
         }
         hoverCollapseWorkItem = workItem
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + Self.hoverCollapseDelay,
+            deadline: .now() + delay,
             execute: workItem
         )
+    }
+
+    private func observeMenuTracking() {
+        guard menuBeginObserver == nil, menuEndObserver == nil else { return }
+        // Use `queue: nil` so tracking notifications run synchronously during
+        // `NSEventTrackingRunLoopMode` instead of being deferred until after
+        // the menu closes.
+        menuBeginObserver = notificationCenter.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                self?.handleMenuDidBeginTracking()
+            } else {
+                DispatchQueue.main.async { self?.handleMenuDidBeginTracking() }
+            }
+        }
+        menuEndObserver = notificationCenter.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                self?.handleMenuDidEndTracking()
+            } else {
+                DispatchQueue.main.async { self?.handleMenuDidEndTracking() }
+            }
+        }
+    }
+
+    private func stopObservingMenuTracking() {
+        if let menuBeginObserver {
+            notificationCenter.removeObserver(menuBeginObserver)
+        }
+        if let menuEndObserver {
+            notificationCenter.removeObserver(menuEndObserver)
+        }
+        menuBeginObserver = nil
+        menuEndObserver = nil
+    }
+
+    private func handleMenuDidBeginTracking() {
+        guard started, isHovered else { return }
+        isMenuTracking = true
+        pendingMenuGraceDelay = nil
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+    }
+
+    private func handleMenuDidEndTracking() {
+        guard isMenuTracking else { return }
+        isMenuTracking = false
+        let graceDelay = pendingMenuGraceDelay
+        pendingMenuGraceDelay = nil
+        guard started, isHovered else { return }
+
+        if windowController.containsScreenPoint(screenMouseLocationProvider()) {
+            isPointerInside = true
+            hoverCollapseWorkItem?.cancel()
+            hoverCollapseWorkItem = nil
+        } else {
+            isPointerInside = false
+            scheduleHoverCollapse(
+                after: graceDelay ?? Self.hoverCollapseDelay,
+                recheckPointerBeforeCollapse: true
+            )
+        }
+    }
+
+    private func keepNotchAliveAfterMenuAction(graceDelay: TimeInterval) {
+        guard started, isHovered else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        if isMenuTracking {
+            pendingMenuGraceDelay = max(pendingMenuGraceDelay ?? 0, graceDelay)
+            return
+        }
+        if windowController.containsScreenPoint(screenMouseLocationProvider()) {
+            isPointerInside = true
+        } else {
+            isPointerInside = false
+            scheduleHoverCollapse(after: graceDelay, recheckPointerBeforeCollapse: true)
+        }
     }
 
     private func resetHoverState() {
@@ -784,6 +966,8 @@ final class NotchRuntimeCoordinator {
         hoverExpandWorkItem = nil
         hoverCollapseWorkItem?.cancel()
         hoverCollapseWorkItem = nil
+        isMenuTracking = false
+        pendingMenuGraceDelay = nil
         isPointerInside = false
         isHovered = false
         isResetScheduleExpanded = false
@@ -792,7 +976,7 @@ final class NotchRuntimeCoordinator {
 
     private func clearAccountDrawerInteractionState() {
         isAccountDrawerExpanded = false
-        selectedAccountIDForSwitch = nil
+        accountCardConfirmation = nil
         viewModel.hoveredAccountID = nil
     }
 
@@ -812,7 +996,7 @@ final class NotchRuntimeCoordinator {
         }
         isAccountDrawerExpanded = isExpanded
         if !isExpanded {
-            selectedAccountIDForSwitch = nil
+            accountCardConfirmation = nil
             viewModel.hoveredAccountID = nil
         } else if let accountsService {
             Task { @MainActor [weak accountsService] in
@@ -826,35 +1010,77 @@ final class NotchRuntimeCoordinator {
         guard accountPickerFilter != filter else { return }
         accountPickerFilter = filter
         filter.save(to: userDefaults)
-        if let selectedAccountIDForSwitch, let accountsService {
+        if let accountCardConfirmation, let accountsService {
             let pickerSnapshot = AccountPickerLogic.snapshot(
                 accounts: accountsService.accounts,
                 activeAccountID: accountsService.activeAccountID,
                 filter: filter
             )
-            if !pickerSnapshot.displayedAccounts.contains(where: { $0.id == selectedAccountIDForSwitch }) {
-                self.selectedAccountIDForSwitch = nil
+            if !accountCardConfirmation.applies(
+                toDisplayedAccounts: pickerSnapshot.displayedAccounts,
+                activeAccountID: accountsService.activeAccountID
+            ) {
+                self.accountCardConfirmation = nil
             }
         }
         render()
     }
 
-    private func setSelectedAccountForSwitch(_ id: UUID?) {
+    private func setAccountCardConfirmation(
+        _ confirmation: AccountCardConfirmation?,
+        fromMenu: Bool
+    ) {
         guard started, isHovered else { return }
-        guard selectedAccountIDForSwitch != id else { return }
-        selectedAccountIDForSwitch = id
+        if fromMenu, confirmation != nil {
+            keepNotchAliveAfterMenuAction(graceDelay: Self.menuConfirmationGraceDelay)
+        }
+        guard accountCardConfirmation != confirmation else { return }
+        accountCardConfirmation = confirmation
         render()
+    }
+
+    private var currentLanguage: AppLanguage {
+        AppLanguage.fromStoredValue(
+            userDefaults.string(forKey: AppLanguage.storageKey)
+        )
     }
 
     private func confirmAccountSwitch(_ id: UUID) {
         guard started, let accountsService else { return }
-        let language = AppLanguage.fromStoredValue(
-            userDefaults.string(forKey: AppLanguage.storageKey)
-        )
+        let language = currentLanguage
         clearAccountDrawerInteractionState()
         Task { @MainActor [weak self, weak accountsService] in
             accountsService?.beginSwitch(to: id, language: language)
             self?.render()
+        }
+    }
+
+    private func confirmAccountDelete(_ id: UUID) {
+        guard started, let accountsService else { return }
+        guard !accountsService.switchPhase.isSwitching else { return }
+        let language = currentLanguage
+        let label = accountsService.account(withID: id)?.shortLabel ?? ""
+        accountCardConfirmation = nil
+        if viewModel.hoveredAccountID == id {
+            viewModel.hoveredAccountID = nil
+        }
+        do {
+            try accountsService.delete(id)
+            showAccountDrawerNotice(
+                message: language.localized(
+                    chinese: "已删除「\(label)」的本地凭据",
+                    english: "Removed credentials for \(label)"
+                ),
+                isError: false
+            )
+        } catch {
+            showAccountDrawerNotice(
+                message: AccountsService.sanitizedQuickActionErrorMessage(
+                    for: error,
+                    language: language
+                ),
+                isError: true
+            )
         }
     }
 
@@ -863,6 +1089,142 @@ final class NotchRuntimeCoordinator {
         Task { @MainActor [weak accountsService] in
             await accountsService?.refreshAllQuotas()
         }
+    }
+
+    private func refreshSingleAccountQuota(_ id: UUID) {
+        guard started, let accountsService else { return }
+        guard !accountsService.switchPhase.isSwitching else { return }
+        keepNotchAliveAfterMenuAction(graceDelay: Self.menuActionGraceDelay)
+        let language = currentLanguage
+        Task { @MainActor [weak self, weak accountsService] in
+            guard let accountsService else { return }
+            guard !accountsService.refreshingAccountIDs.contains(id) else { return }
+            do {
+                try await accountsService.refreshQuota(for: id)
+            } catch {
+                self?.showAccountDrawerNotice(
+                    message: AccountsService.sanitizedQuickActionErrorMessage(
+                        for: error,
+                        language: language
+                    ),
+                    isError: true
+                )
+            }
+        }
+    }
+
+    private func addAccountByBrowserLogin() {
+        guard started, let accountsService else { return }
+        let language = currentLanguage
+        resetHoverState()
+        render()
+        presentBrowserLoginHandler(accountsService, language)
+    }
+
+    private func adoptLocalAccountLogin() {
+        guard started, let accountsService else { return }
+        let language = currentLanguage
+        keepNotchAliveAfterMenuAction(graceDelay: Self.menuActionGraceDelay)
+        Task { @MainActor [weak self, weak accountsService] in
+            guard let self, let accountsService else { return }
+            do {
+                let profile = try accountsService.importCurrentCodexSession()
+                self.showAccountDrawerNotice(
+                    message: language.localized(
+                        chinese: "已导入当前登录「\(profile.shortLabel)」",
+                        english: "Adopted local login \(profile.shortLabel)"
+                    ),
+                    isError: false
+                )
+            } catch {
+                self.showAccountDrawerNotice(
+                    message: AccountsService.sanitizedQuickActionErrorMessage(
+                        for: error,
+                        language: language
+                    ),
+                    isError: true
+                )
+            }
+        }
+    }
+
+    private func importAccountAuthFile() {
+        guard started, let accountsService else { return }
+        let language = currentLanguage
+        resetHoverState()
+        render()
+        openAuthFilePanelHandler { [weak self, weak accountsService] url in
+            guard let self, let accountsService, let url else { return }
+            Task { @MainActor in
+                self.importAccountAuthFile(at: url, using: accountsService, language: language)
+            }
+        }
+    }
+
+    @MainActor
+    private func importAccountAuthFile(
+        at url: URL,
+        using accountsService: AccountsService,
+        language: AppLanguage
+    ) {
+        do {
+            let data = try Data(contentsOf: url)
+            let profile = try accountsService.importSession(data)
+            showAccountDrawerNotice(
+                message: language.localized(
+                    chinese: "已导入账号「\(profile.shortLabel)」",
+                    english: "Imported account \(profile.shortLabel)"
+                ),
+                isError: false,
+                autoDismissAfter: 4.0
+            )
+            Task { @MainActor [weak accountsService] in
+                try? await accountsService?.refreshQuota(for: profile.id)
+            }
+        } catch {
+            showAccountDrawerNotice(
+                message: AccountsService.sanitizedQuickActionErrorMessage(
+                    for: error,
+                    language: language
+                ),
+                isError: true
+            )
+        }
+    }
+
+    private func openAccountSettings(editingAccountID: UUID?) {
+        guard started else { return }
+        resetHoverState()
+        render()
+        openSettingsHandler(.accounts, editingAccountID)
+    }
+
+    private func showAccountDrawerNotice(
+        message: String,
+        isError: Bool,
+        autoDismissAfter delay: TimeInterval = NotchRuntimeCoordinator.accountNoticeAutoDismissDelay
+    ) {
+        accountDrawerNoticeDismissTask?.cancel()
+        accountDrawerNoticeDismissTask = nil
+        let notice = AccountDrawerNotice(message: message, isError: isError)
+        accountDrawerNotice = notice
+        render()
+        if !isError {
+            accountDrawerNoticeDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self, self.accountDrawerNotice?.id == notice.id else { return }
+                self.accountDrawerNotice = nil
+                self.render()
+            }
+        }
+    }
+
+    private func dismissAccountDrawerNotice() {
+        accountDrawerNoticeDismissTask?.cancel()
+        accountDrawerNoticeDismissTask = nil
+        guard accountDrawerNotice != nil else { return }
+        accountDrawerNotice = nil
+        render()
     }
 
     private func dismissAccountSwitchError() {
@@ -1036,14 +1398,14 @@ final class NotchRuntimeCoordinator {
             filter: accountPickerFilter
         )
         let isConfirming = drawerExpanded
-            && selectedAccountIDForSwitch != nil
-            && snapshot.displayedAccounts.contains(where: {
-                $0.id == selectedAccountIDForSwitch && $0.id != accountsService.activeAccountID
-            })
+            && (accountCardConfirmation?.applies(
+                toDisplayedAccounts: snapshot.displayedAccounts,
+                activeAccountID: accountsService.activeAccountID
+            ) ?? false)
         let showsBanner: Bool
         switch accountsService.switchPhase {
         case .idle:
-            showsBanner = sessionAuthDrift != nil
+            showsBanner = accountDrawerNotice != nil || sessionAuthDrift != nil
         case .switching, .failed:
             showsBanner = accountCount >= 1
         }
@@ -1150,7 +1512,7 @@ final class NotchRuntimeCoordinator {
         }
         let accountLayout = currentAccountSectionLayout
         if !accountLayout.isConfirmingAccount {
-            selectedAccountIDForSwitch = nil
+            accountCardConfirmation = nil
         }
         let layout = NotchGeometry.layout(
             metrics: metrics,
@@ -1190,7 +1552,8 @@ final class NotchRuntimeCoordinator {
             isResetScheduleExpanded: isResetScheduleExpanded,
             isAccountDrawerExpanded: accountLayout.isDrawerExpanded,
             accountPickerFilter: accountPickerFilter,
-            selectedAccountIDForSwitch: selectedAccountIDForSwitch,
+            accountCardConfirmation: accountCardConfirmation,
+            accountDrawerNotice: accountDrawerNotice,
             sessionAuthDrift: sessionAuthDrift,
             isPointerInside: isPointerInside,
             animationsEnabled: animationsEnabled,
@@ -1271,6 +1634,7 @@ final class NotchRuntimeCoordinator {
             compactLeadingInset: layout.compactLeadingInset,
             surfaceSize: displayState == .hidden ? targetFrame.size : layout.compactFrame.size,
             isResetScheduleExpanded: false,
+            accountDrawerNotice: accountDrawerNotice,
             sessionAuthDrift: sessionAuthDrift,
             isPointerInside: isPointerInside && displayState != .hidden,
             animationsEnabled: animationsEnabled,
