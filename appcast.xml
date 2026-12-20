@@ -3,25 +3,25 @@
     <channel>
         <title>CodexNotch</title>
         <item>
-            <title>2.1.4</title>
-            <pubDate>Thu, 17 Dec 2026 14:34:16 +0800</pubDate>
-            <sparkle:version>31</sparkle:version>
-            <sparkle:shortVersionString>2.1.4</sparkle:shortVersionString>
+            <title>2.1.5</title>
+            <pubDate>Sun, 20 Dec 2026 22:51:01 +0800</pubDate>
+            <sparkle:version>32</sparkle:version>
+            <sparkle:shortVersionString>2.1.5</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# CodexNotch 2.1.4
+            <description sparkle:format="markdown"><![CDATA[# CodexNotch 2.1.5
 
-CodexNotch 2.1.4 adds quick account management directly inside the expanded notch account drawer so you can add, import, re-authenticate, refresh, and remove accounts without detouring through Settings.
+CodexNotch 2.1.5 eliminates false session-mismatch warnings during single-account usage and adds a one-click **Restart** action when `~/.codex/auth.json` changes externally while Codex Desktop is running.
 
-- **Toolbar `+` quick add menu:** Add accounts directly from the account drawer via isolated browser OAuth sign-in, adopting the active `~/.codex/auth.json` session, importing an `auth.json` file, or jumping straight to **Settings → Accounts**.
-- **Per-account right-click actions & inline confirmations:** Right-click any account card to switch or relaunch Codex, sign in again when signed out, refresh that single account's quota, jump directly to its name/note editor in Settings, or remove its local saved credentials with an inline confirmation footer (leaving `~/.codex/auth.json` and any running Codex session untouched). Signed-out cards also offer a direct **Sign in** button inside their inline confirmation bar.
-- **Standalone browser login window & menu-safe hover:** Signing in or re-authenticating from the notch opens a lightweight standalone login window that lets your browser come to the front during OAuth, while menu tracking suspends notch auto-collapse so context menus and inline confirmations stay steady.
+- **Deterministic desktop session identity detection:** Verifies the running Codex Desktop account directly against Codex Desktop's persisted active-owner hash (`electron-renderer-content-owner`) and post-switch thread metadata instead of comparing mutable rate-limit `reset_at` timestamps. Routine OAuth token refreshes, early server-side weekly window resets, and idle rollout histories no longer trigger false mismatch banners, while genuine external `auth.json` switches are detected within seconds before sending a prompt.
+- **Time-ordered live quota merging:** Keeps `/wham/usage` authoritative across devices and web/cloud usage, overlays rollout `rate_limits` only for newer intra-poll turns while preserving reset credits, and isolates terminal `codex` CLI rollouts from Codex Desktop split-brain state.
+- **One-click **Restart** button on the drift banner:** Adds an inline **Restart** action directly inside the amber session-drift banner to safely quit and relaunch Codex Desktop against the current `~/.codex/auth.json` while preserving shutdown-rotated outgoing tokens in the local Vault.
 
 Update from Settings → Check Updates, or download the DMG or ZIP. Existing preferences and saved accounts are preserved.
 
-Downloads are available for Apple Silicon on macOS 14 or later. The app has not been notarized by Apple. See the [installation guide](https://github.com/fengdwx/codex-notch/blob/v2.1.4/README.md#install).
+Downloads are available for Apple Silicon on macOS 14 or later. The app has not been notarized by Apple. See the [installation guide](https://github.com/fengdwx/codex-notch/blob/v2.1.5/README.md#install).
 ]]></description>
-            <enclosure url="https://github.com/fengdwx/codex-notch/releases/download/v2.1.4/CodexNotch-2.1.4-macOS-arm64.zip" length="4969319" type="application/octet-stream" sparkle:edSignature="vLk1g0VQTbP8PzUIXF0+gxqT+ZKhRRPRtLX96EpPnZL20KTAuNUsPLpVw8SEIJHdHU2c9aHVkb07OBJpUxa3AA=="/>
+            <enclosure url="https://github.com/fengdwx/codex-notch/releases/download/v2.1.5/CodexNotch-2.1.5-macOS-arm64.zip" length="5030952" type="application/octet-stream" sparkle:edSignature="SojRE/tiF+uAcE5FPH5ghCi77lmG+YXHdZD8ZexNg7WatkEWVbkCo9ELmLumj+dIjC+S+Hr7a7BIftrayD+5Bg=="/>
         </item>
     </channel>
 </rss>
