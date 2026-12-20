@@ -20,7 +20,6 @@ final class NotchRuntimeCoordinator {
     // Recovery only stats unchanged files; normal events read just changed paths.
     static let rolloutRescanInterval: TimeInterval = 5
     static let usageRefreshInterval: TimeInterval = 60
-    static let driftRevalidationCooldown: TimeInterval = 15
     static let titleRefreshInterval: TimeInterval = 15
     static let hoverExpandDelay: TimeInterval = 0.18
     static let hoverCollapseDelay: TimeInterval = 0.12
@@ -34,12 +33,15 @@ final class NotchRuntimeCoordinator {
     private let authReader: CodexAuthReader
     private let sessionStore: ActiveSessionStore
     private var threadTitleReader: ThreadTitleReading
+    private var desktopStateReader: CodexDesktopStateReading
+    private let hasCustomDesktopStateReader: Bool
     private var rolloutMonitor: RolloutActivityMonitor
     private let accountsService: AccountsService?
     private let urlSession: URLSession
     private let usageEndpoint: URL
     private let nowProvider: () -> Date
-    private let codexAppLaunchDateProvider: () -> Date?
+    private let runningCodexProcessProvider: () -> RunningCodexProcess?
+    private let standaloneCodexLauncher: CodexLaunching
     private let userDefaults: UserDefaults
     private let viewModel: NotchViewModel
     private let notificationCenter: NotificationCenter
@@ -76,11 +78,15 @@ final class NotchRuntimeCoordinator {
     private var titleRefreshInFlight = false
     private var usage: UsageSnapshot?
     private var usageCredentials: CodexCredentials?
-    private var usageAuthModifiedAt: Date?
     private var lastObservedAuthFileFingerprint: CodexAuthFileFingerprint?
+    private var cachedDiskAuthFingerprint: CodexAuthFileFingerprint?
+    private var cachedDiskIdentity: AccountIdentity?
+    private var observedDiskIdentityChangedAt: Date?
+    private var processAccountBinding: ProcessAccountBinding?
     private var latestRolloutRateLimit: RolloutRateLimitObservation?
+    private var latestDesktopRolloutRateLimit: RolloutRateLimitObservation?
     private var sessionAuthDrift: SessionAuthDrift?
-    private var lastDriftRevalidationRequestAt: Date?
+    private var standaloneDriftRelaunchInFlight = false
     private var lastUsageRequestAt: Date?
     private var usageRequestID: UUID?
     private var hoverExpandWorkItem: DispatchWorkItem?
@@ -107,14 +113,25 @@ final class NotchRuntimeCoordinator {
         authReader: CodexAuthReader = CodexAuthReader(),
         sessionStore: ActiveSessionStore = ActiveSessionStore(),
         threadTitleReader: ThreadTitleReading? = nil,
+        desktopStateReader: CodexDesktopStateReading? = nil,
         urlSession: URLSession = CodexUsageClient.defaultSession,
         usageEndpoint: URL = CodexUsageClient.defaultEndpoint,
         nowProvider: @escaping () -> Date = { .now },
-        codexAppLaunchDateProvider: @escaping () -> Date? = {
-            NSRunningApplication.runningApplications(
+        runningCodexProcessProvider: @escaping () -> RunningCodexProcess? = {
+            let apps = NSRunningApplication.runningApplications(
                 withBundleIdentifier: AppIdentity.chatGPTCodexBundleIdentifier
-            ).compactMap(\.launchDate).max()
+            )
+            guard let app = apps.max(by: {
+                ($0.launchDate ?? .distantPast) < ($1.launchDate ?? .distantPast)
+            }) else {
+                return nil
+            }
+            return RunningCodexProcess(
+                pid: app.processIdentifier,
+                launchDate: app.launchDate
+            )
         },
+        standaloneCodexLauncher: CodexLaunching = LiveCodexLauncher(),
         userDefaults: UserDefaults = .standard,
         viewModel: NotchViewModel = NotchViewModel(),
         resetDialogs: ResetCreditDialogPresenter = ResetCreditDialogPresenter(),
@@ -133,7 +150,8 @@ final class NotchRuntimeCoordinator {
         self.urlSession = urlSession
         self.usageEndpoint = usageEndpoint
         self.nowProvider = nowProvider
-        self.codexAppLaunchDateProvider = codexAppLaunchDateProvider
+        self.runningCodexProcessProvider = runningCodexProcessProvider
+        self.standaloneCodexLauncher = standaloneCodexLauncher
         self.userDefaults = userDefaults
         self.viewModel = viewModel
         self.resetDialogs = resetDialogs
@@ -172,6 +190,8 @@ final class NotchRuntimeCoordinator {
 
         let codexHome = accountsService?.activeHomeURL ?? authReader.rootDirectory
         self.threadTitleReader = threadTitleReader ?? CodexThreadTitleReader(codexHomeURL: codexHome)
+        self.hasCustomDesktopStateReader = desktopStateReader != nil
+        self.desktopStateReader = desktopStateReader ?? CodexDesktopStateReader(codexHomeURL: codexHome)
         self.rolloutMonitor = RolloutActivityMonitor(
             rootURL: codexHome.appendingPathComponent("sessions", isDirectory: true),
             store: sessionStore
@@ -253,6 +273,9 @@ final class NotchRuntimeCoordinator {
         viewModel.onDismissAccountDrawerNotice = { [weak self] in
             self?.dismissAccountDrawerNotice()
         }
+        viewModel.onRelaunchCodexForAuthDrift = { [weak self] in
+            self?.relaunchCodexForAuthDrift()
+        }
         observeAccountsService()
 
         windowController.onScreenParametersChanged = { [weak self] in
@@ -288,15 +311,18 @@ final class NotchRuntimeCoordinator {
             guard let self else { return }
             self.rolloutMonitor.rescan()
             self.checkSharedAuthFileChangeIfNeeded()
-            if self.sessionAuthDrift != nil, self.recomputeSessionAuthDrift() {
+            if self.recomputeSessionAuthDrift() {
                 self.render()
             }
         }
 
+        let startupNow = nowProvider()
         lastObservedAuthFileFingerprint = activeAuthReader.authFileFingerprint()
+        refreshDiskAuthIdentityIfNeeded(now: startupNow, recordTransition: false)
+        recomputeSessionAuthDrift(now: startupNow)
         refreshUsage()
         pollSessions()
-        render()
+        render(now: startupNow)
     }
 
     /// Re-points session monitoring at the active account's Codex home after a
@@ -314,6 +340,9 @@ final class NotchRuntimeCoordinator {
 
         let home = accountsService?.activeHomeURL ?? authReader.rootDirectory
         threadTitleReader = CodexThreadTitleReader(codexHomeURL: home)
+        if !hasCustomDesktopStateReader {
+            desktopStateReader = CodexDesktopStateReader(codexHomeURL: home)
+        }
         rolloutMonitor = RolloutActivityMonitor(
             rootURL: home.appendingPathComponent("sessions", isDirectory: true),
             store: sessionStore
@@ -321,12 +350,18 @@ final class NotchRuntimeCoordinator {
         usageTask?.cancel()
         usageRequestID = nil
         usageCredentials = nil
+        let reloadNow = nowProvider()
         let authFingerprint = activeAuthReader.authFileFingerprint()
-        usageAuthModifiedAt = authFingerprint?.modifiedAt
         lastObservedAuthFileFingerprint = authFingerprint
+        cachedDiskAuthFingerprint = nil
+        cachedDiskIdentity = nil
+        observedDiskIdentityChangedAt = nil
+        processAccountBinding = nil
+        refreshDiskAuthIdentityIfNeeded(now: reloadNow, recordTransition: false)
         latestRolloutRateLimit = nil
+        latestDesktopRolloutRateLimit = nil
         sessionAuthDrift = nil
-        lastDriftRevalidationRequestAt = nil
+        recomputeSessionAuthDrift(now: reloadNow)
         resetTask?.cancel()
         resetController = nil
         usage = accountsService?.activeAccount?.quota?.previewUsageSnapshot(preservingResetCreditsFrom: nil)
@@ -335,7 +370,7 @@ final class NotchRuntimeCoordinator {
         rolloutMonitor.start()
         pollSessions()
         refreshUsage()
-        render()
+        render(now: reloadNow)
     }
 
     private func installRolloutCallbacks(generation: UUID) {
@@ -366,11 +401,15 @@ final class NotchRuntimeCoordinator {
         usageTask?.cancel()
         usageTask = nil
         usageRequestID = nil
-        usageAuthModifiedAt = nil
         lastObservedAuthFileFingerprint = nil
+        cachedDiskAuthFingerprint = nil
+        cachedDiskIdentity = nil
+        observedDiskIdentityChangedAt = nil
+        processAccountBinding = nil
         latestRolloutRateLimit = nil
+        latestDesktopRolloutRateLimit = nil
         sessionAuthDrift = nil
-        lastDriftRevalidationRequestAt = nil
+        standaloneDriftRelaunchInFlight = false
         resetTask?.cancel()
         resetTask = nil
         resetDialogs.dismiss()
@@ -463,10 +502,13 @@ final class NotchRuntimeCoordinator {
 
         let sessionsChanged = snapshot.activeSessions != lastSessionSnapshot?.activeSessions
             || snapshot.recentCompletions != lastSessionSnapshot?.recentCompletions
+        let rateLimitChanged = snapshot.latestRateLimit != lastSessionSnapshot?.latestRateLimit
+            || snapshot.latestDesktopRateLimit != lastSessionSnapshot?.latestDesktopRateLimit
         lastSessionSnapshot = snapshot
         latestRolloutRateLimit = snapshot.latestRateLimit
+        latestDesktopRolloutRateLimit = snapshot.latestDesktopRateLimit
         let driftChanged = recomputeSessionAuthDrift(now: now)
-        guard sessionsChanged || driftChanged || feedbackChanged else {
+        guard sessionsChanged || driftChanged || rateLimitChanged || feedbackChanged else {
             viewModel.updateClock(now: now)
             refreshTitlesIfNeeded(now: now)
             return
@@ -551,38 +593,101 @@ final class NotchRuntimeCoordinator {
     }
 
     private var effectiveUsage: UsageSnapshot? {
-        sessionAuthDrift?.liveUsage ?? usage
+        EffectiveUsageResolver.resolve(
+            apiUsage: usage,
+            latestRollout: latestRolloutRateLimit,
+            drift: sessionAuthDrift,
+            lastIdentityChangeAt: observedDiskIdentityChangedAt
+        )
+    }
+
+    private func refreshDiskAuthIdentityIfNeeded(now: Date, recordTransition: Bool) {
+        let fingerprint = activeAuthReader.authFileFingerprint()
+        guard fingerprint != cachedDiskAuthFingerprint else { return }
+        let previousIdentity = cachedDiskIdentity
+        cachedDiskAuthFingerprint = fingerprint
+        let parsedIdentity = (try? Data(contentsOf: activeAuthReader.authFileURL))
+            .flatMap { try? AccountIdentityParser.parse($0) }
+        cachedDiskIdentity = parsedIdentity
+
+        if recordTransition {
+            if let previousIdentity, let parsedIdentity {
+                if !previousIdentity.matches(parsedIdentity) {
+                    observedDiskIdentityChangedAt = max(now, fingerprint?.modifiedAt ?? now)
+                }
+            } else if previousIdentity == nil, parsedIdentity != nil {
+                observedDiskIdentityChangedAt = max(now, fingerprint?.modifiedAt ?? now)
+            } else if parsedIdentity == nil {
+                observedDiskIdentityChangedAt = nil
+            }
+        }
+    }
+
+    private func resolvedDiskAccount(for diskIdentity: AccountIdentity?) -> AccountProfile? {
+        guard let accountsService else { return nil }
+        guard let diskIdentity else { return accountsService.activeAccount }
+        let profiles = accountsService.accounts
+        let identities = accountsService.accountIdentities
+
+        if let ownerHash = diskIdentity.ownerHash {
+            let matches = profiles.filter { identities[$0.id]?.ownerHash == ownerHash }
+            if matches.count == 1 {
+                return matches[0]
+            }
+        }
+        if let accountID = diskIdentity.accountIdentifier, !accountID.isEmpty {
+            if let matched = profiles.first(where: {
+                $0.accountIdentifier == accountID || identities[$0.id]?.accountIdentifier == accountID
+            }) {
+                return matched
+            }
+            return nil
+        }
+        if let email = diskIdentity.email, !email.isEmpty {
+            return profiles.first {
+                $0.email?.caseInsensitiveCompare(email) == .orderedSame
+            }
+        }
+        return profiles.first { $0.fingerprint == diskIdentity.fingerprint }
     }
 
     private func checkSharedAuthFileChangeIfNeeded() {
         guard started, !viewModel.isUsingResetCredit else { return }
         let current = activeAuthReader.authFileFingerprint()
         guard current != lastObservedAuthFileFingerprint else { return }
+        let now = nowProvider()
         lastObservedAuthFileFingerprint = current
+        refreshDiskAuthIdentityIfNeeded(now: now, recordTransition: true)
+        if recomputeSessionAuthDrift(now: now) {
+            render(now: now)
+        }
         refreshUsage()
     }
 
     @discardableResult
     private func recomputeSessionAuthDrift(now: Date? = nil) -> Bool {
+        let checkNow = now ?? nowProvider()
+        refreshDiskAuthIdentityIfNeeded(now: checkNow, recordTransition: true)
+        let effectiveAuthChangedAt = [
+            cachedDiskAuthFingerprint?.modifiedAt,
+            observedDiskIdentityChangedAt
+        ].compactMap { $0 }.max()
+
         let resolution = SessionAuthDriftResolver.resolve(
-            sharedAuthUsage: usage,
-            sharedAuthModifiedAt: usageAuthModifiedAt,
-            diskAccount: accountsService?.activeAccount,
-            rolloutRateLimit: latestRolloutRateLimit,
+            runningProcess: runningCodexProcessProvider(),
+            diskIdentity: cachedDiskIdentity,
+            effectiveAuthChangedAt: effectiveAuthChangedAt,
+            diskAccount: resolvedDiskAccount(for: cachedDiskIdentity),
+            desktopSnapshot: desktopStateReader.readSnapshot(),
+            previousProcessBinding: processAccountBinding,
             accounts: accountsService?.accounts ?? [],
-            codexAppLaunchDate: codexAppLaunchDateProvider()
+            accountIdentities: accountsService?.accountIdentities ?? [:],
+            latestDesktopRollout: latestDesktopRolloutRateLimit,
+            now: checkNow
         )
+        processAccountBinding = resolution.updatedProcessBinding
         let changed = sessionAuthDrift != resolution.drift
         sessionAuthDrift = resolution.drift
-
-        if resolution.needsFreshAPIUsage, !viewModel.isUsingResetCredit {
-            let checkNow = now ?? nowProvider()
-            if checkNow.timeIntervalSince(lastDriftRevalidationRequestAt ?? .distantPast)
-                >= Self.driftRevalidationCooldown {
-                lastDriftRevalidationRequestAt = checkNow
-                refreshUsage()
-            }
-        }
         return changed
     }
 
@@ -652,7 +757,6 @@ final class NotchRuntimeCoordinator {
                     guard let self, self.usageRequestID == requestID else { return }
                     self.usage = snapshot
                     self.usageCredentials = finalCredentials
-                    self.usageAuthModifiedAt = finalFingerprint?.modifiedAt
                     self.lastObservedAuthFileFingerprint = finalFingerprint
                     self.accountsService?.recordSharedAuthUsageSuccess(
                         credentials: finalCredentials,
@@ -765,7 +869,6 @@ final class NotchRuntimeCoordinator {
                 let authFingerprint = reader.authFileFingerprint()
                 self.usage = snapshot
                 self.usageCredentials = credentials
-                self.usageAuthModifiedAt = authFingerprint?.modifiedAt
                 self.lastObservedAuthFileFingerprint = authFingerprint
                 self.lastUsageRequestAt = self.nowProvider()
                 self.recomputeSessionAuthDrift()
@@ -825,7 +928,7 @@ final class NotchRuntimeCoordinator {
             hoverCollapseWorkItem = nil
             pendingMenuGraceDelay = nil
             checkSharedAuthFileChangeIfNeeded()
-            if sessionAuthDrift != nil, recomputeSessionAuthDrift() {
+            if recomputeSessionAuthDrift() {
                 render()
             }
 
@@ -1050,8 +1153,45 @@ final class NotchRuntimeCoordinator {
         let language = currentLanguage
         clearAccountDrawerInteractionState()
         Task { @MainActor [weak self, weak accountsService] in
+            if accountsService?.lastFailedActionWasSharedRelaunch == true {
+                self?.relaunchCodexForAuthDrift()
+                return
+            }
             accountsService?.beginSwitch(to: id, language: language)
             self?.render()
+        }
+    }
+
+    private func relaunchCodexForAuthDrift() {
+        guard started else { return }
+        let language = currentLanguage
+        clearAccountDrawerInteractionState()
+
+        if let accountsService {
+            guard !accountsService.switchPhase.isSwitching else { return }
+            let sourceIdentity = sessionAuthDrift?.liveAccountID
+                .flatMap { accountsService.accountIdentities[$0] }
+                ?? processAccountBinding?.identity
+            Task { @MainActor [weak self, weak accountsService] in
+                accountsService?.beginRelaunchForSharedAuth(
+                    sourceIdentity: sourceIdentity,
+                    language: language
+                )
+                self?.render()
+            }
+            return
+        }
+
+        guard !standaloneDriftRelaunchInFlight else { return }
+        standaloneDriftRelaunchInFlight = true
+        let launcher = standaloneCodexLauncher
+        Task { @MainActor [weak self] in
+            defer { self?.standaloneDriftRelaunchInFlight = false }
+            try? await launcher.restartShared()
+            guard let self, self.started else { return }
+            self.recomputeSessionAuthDrift()
+            self.refreshUsage()
+            self.render()
         }
     }
 
@@ -1406,8 +1546,12 @@ final class NotchRuntimeCoordinator {
         switch accountsService.switchPhase {
         case .idle:
             showsBanner = accountDrawerNotice != nil || sessionAuthDrift != nil
-        case .switching, .failed:
+        case .relaunching:
+            showsBanner = true
+        case .switching:
             showsBanner = accountCount >= 1
+        case .failed:
+            showsBanner = accountCount >= 1 || accountsService.lastFailedActionWasSharedRelaunch
         }
         let reservesFiveHourRow = false
         return AccountSectionLayoutInputs(

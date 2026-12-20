@@ -16,11 +16,16 @@ private enum DeferredTokenRefreshError: Error {
 enum AccountSwitchPhase: Equatable, Sendable {
     case idle
     case switching(targetID: UUID)
+    case relaunching
     case failed(targetID: UUID?, message: String)
 
     var isSwitching: Bool {
-        if case .switching = self { return true }
-        return false
+        switch self {
+        case .switching, .relaunching:
+            return true
+        case .idle, .failed:
+            return false
+        }
     }
 }
 
@@ -45,6 +50,8 @@ final class AccountsService: ObservableObject {
     private let isCodexAppRunning: () -> Bool
     private let nowProvider: () -> Date
     private var switchCompletionResetTask: Task<Void, Never>?
+    private let identitiesLock = NSLock()
+    private var cachedAccountIdentities: [UUID: AccountIdentity] = [:]
     @MainActor private var inFlightTokenRefreshes: [UUID: Task<Data, Error>] = [:]
     @MainActor private var lastSwitchCompletedAt: Date?
     private lazy var isolatedLoginService: IsolatedLoginService = IsolatedLoginService(
@@ -59,6 +66,7 @@ final class AccountsService: ObservableObject {
     @Published private(set) var accounts: [AccountProfile] = []
     @Published private(set) var activeAccountID: UUID?
     @Published private(set) var switchPhase: AccountSwitchPhase = .idle
+    @Published private(set) var lastFailedActionWasSharedRelaunch = false
     @Published private(set) var recentSwitchCompletedAt: Date?
     @Published private(set) var isRefreshingQuotas = false
     @Published private(set) var refreshingAccountIDs: Set<UUID> = []
@@ -105,8 +113,22 @@ final class AccountsService: ObservableObject {
     /// per-account home to report. The notch always reads the default home.
     var activeHomeURL: URL? { nil }
 
+    var defaultCodexHomeURL: URL { defaultCodexHome }
+
     var sharedAuthURL: URL {
         defaultCodexHome.appendingPathComponent("auth.json")
+    }
+
+    var accountIdentities: [UUID: AccountIdentity] {
+        identitiesLock.lock()
+        defer { identitiesLock.unlock() }
+        return cachedAccountIdentities
+    }
+
+    private func setCachedIdentity(_ identity: AccountIdentity?, for id: UUID) {
+        identitiesLock.lock()
+        cachedAccountIdentities[id] = identity
+        identitiesLock.unlock()
     }
 
     /// Called after a successful switch so long-lived observers (the notch
@@ -143,11 +165,25 @@ final class AccountsService: ObservableObject {
         }
 
         accounts = envelope.accounts
+        rebuildCachedIdentities(for: envelope.accounts)
         activeAccountID = envelope.activeAccountID.flatMap { id in
             accounts.contains { $0.id == id } ? id : nil
         }
         try reconcileActiveAccount()
         captureActiveAuth()
+    }
+
+    private func rebuildCachedIdentities(for profiles: [AccountProfile]) {
+        var resolved: [UUID: AccountIdentity] = [:]
+        for profile in profiles {
+            if let data = try? vault.retrieve(profile.id),
+               let identity = try? AccountIdentityParser.parse(data) {
+                resolved[profile.id] = identity
+            }
+        }
+        identitiesLock.lock()
+        cachedAccountIdentities = resolved
+        identitiesLock.unlock()
     }
 
     private func reconcileActiveAccount() throws {
@@ -182,6 +218,7 @@ final class AccountsService: ObservableObject {
 
         switchCompletionResetTask?.cancel()
         recentSwitchCompletedAt = nil
+        lastFailedActionWasSharedRelaunch = false
         switchPhase = .switching(targetID: id)
 
         return Task { @MainActor [weak self] in
@@ -207,9 +244,47 @@ final class AccountsService: ObservableObject {
         }
     }
 
+    @discardableResult
+    @MainActor
+    func beginRelaunchForSharedAuth(
+        sourceIdentity: AccountIdentity? = nil,
+        language: AppLanguage = .chinese
+    ) -> Task<Void, Never>? {
+        guard !switchPhase.isSwitching else { return nil }
+
+        switchCompletionResetTask?.cancel()
+        recentSwitchCompletedAt = nil
+        lastFailedActionWasSharedRelaunch = false
+        switchPhase = .relaunching
+
+        return Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.relaunchForSharedAuth(sourceIdentity: sourceIdentity)
+                self.switchPhase = .idle
+                let completedAt = Date()
+                self.recentSwitchCompletedAt = completedAt
+                self.switchCompletionResetTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1.8))
+                    guard !Task.isCancelled, let self else { return }
+                    if self.recentSwitchCompletedAt == completedAt {
+                        self.recentSwitchCompletedAt = nil
+                    }
+                }
+            } catch {
+                self.lastFailedActionWasSharedRelaunch = true
+                self.switchPhase = .failed(
+                    targetID: self.activeAccountID,
+                    message: Self.sanitizedQuickActionErrorMessage(for: error, language: language)
+                )
+            }
+        }
+    }
+
     @MainActor
     func dismissSwitchError() {
         guard case .failed = switchPhase else { return }
+        lastFailedActionWasSharedRelaunch = false
         switchPhase = .idle
     }
 
@@ -437,6 +512,79 @@ final class AccountsService: ObservableObject {
         }
     }
 
+    /// Quits and relaunches Codex Desktop so it picks up the credentials already
+    /// present in `~/.codex/auth.json` (used when resolving external auth drift,
+    /// including unimported `codex login` accounts). Protects the desired
+    /// `auth.json` if the outgoing Codex instance flushes an older account's
+    /// token during shutdown.
+    func relaunchForSharedAuth(
+        sourceIdentity: AccountIdentity? = nil,
+        force: Bool = false
+    ) async throws {
+        if !force {
+            let sessions = sessionDetector.externalSessions()
+            if !sessions.isEmpty {
+                throw AccountError.externalSessionsRunning(sessions.count)
+            }
+        }
+
+        let authURL = sharedAuthURL
+        guard let desiredAuthData = try? Data(contentsOf: authURL) else {
+            throw CodexAuthError.authFileUnavailable
+        }
+        let targetIdentity = try AccountIdentityParser.parse(desiredAuthData)
+        if let matchedTarget = match(targetIdentity) {
+            syncVaultIfFresher(desiredAuthData, for: matchedTarget.id, preferCandidateOnTie: true)
+        }
+
+        await launcher.quit()
+
+        var finalAuthData = desiredAuthData
+        var outgoingIdentity = sourceIdentity
+        if let postQuitData = try? Data(contentsOf: authURL),
+           let postQuitIdentity = try? AccountIdentityParser.parse(postQuitData) {
+            if postQuitIdentity.matches(targetIdentity) {
+                if AccountAuthFreshness.shouldReplace(
+                    existing: desiredAuthData,
+                    with: postQuitData,
+                    preferCandidateOnTie: true
+                ) {
+                    finalAuthData = postQuitData
+                }
+            } else {
+                outgoingIdentity = outgoingIdentity ?? postQuitIdentity
+                if let outgoingProfile = match(postQuitIdentity) {
+                    syncVaultIfFresher(postQuitData, for: outgoingProfile.id, preferCandidateOnTie: true)
+                }
+            }
+        }
+
+        try PrivateFileWriter.write(finalAuthData, to: authURL, fileManager: fileManager)
+        if let matchedTarget = match(targetIdentity) {
+            syncVaultIfFresher(finalAuthData, for: matchedTarget.id, preferCandidateOnTie: true)
+        }
+        _ = try? SidebarProjectSynchronizer.synchronizeCodexHome(
+            defaultCodexHome,
+            sourceIdentity: outgoingIdentity,
+            targetIdentity: targetIdentity,
+            fileManager: fileManager
+        )
+        try await launcher.launchShared()
+
+        try await MainActor.run {
+            let completedAt = nowProvider()
+            let resolvedID = match(targetIdentity)?.id
+            activeAccountID = resolvedID
+            lastSwitchCompletedAt = completedAt
+            if let resolvedID,
+               let index = accounts.firstIndex(where: { $0.id == resolvedID }) {
+                accounts[index].lastUsedAt = completedAt
+            }
+            try persist()
+            onActiveAccountChanged?()
+        }
+    }
+
     /// Persists the tokens the running Codex refreshed inside `~/.codex`
     /// without ever downgrading a fresher Vault copy.
     private func captureActiveAuth() {
@@ -463,6 +611,9 @@ final class AccountsService: ObservableObject {
             }
         }
         try? vault.store(candidate, for: id)
+        if let identity = try? AccountIdentityParser.parse(candidate) {
+            setCachedIdentity(identity, for: id)
+        }
     }
 
     private func authDataForLaunch(_ id: UUID) throws -> Data {
@@ -502,6 +653,7 @@ final class AccountsService: ObservableObject {
 
         failedQuotaAccountIDs.remove(profile.id)
         try vault.store(data, for: profile.id)
+        setCachedIdentity(identity, for: profile.id)
         try persist()
         return profile
     }
@@ -853,6 +1005,9 @@ final class AccountsService: ObservableObject {
                     // caller cancellation or follow-up network errors never lose
                     // a newly issued refresh_token.
                     try self.vault.store(updatedData, for: id)
+                    if let updatedIdentity = try? AccountIdentityParser.parse(updatedData) {
+                        self.setCachedIdentity(updatedIdentity, for: id)
+                    }
                 }
 
                 // Once `/oauth/token` succeeds, `expectedSharedData`'s refresh_token
@@ -940,9 +1095,10 @@ final class AccountsService: ObservableObject {
         }
         accounts[index].quota = AccountQuota(
             snapshot: snapshot,
-            planType: accounts[index].planType
+            planType: accounts[index].planType,
+            checkedAt: snapshot.fetchedAt
         )
-        accounts[index].lastCheckedAt = .now
+        accounts[index].lastCheckedAt = snapshot.fetchedAt
         accounts[index].availabilityStatus = .available
         failedQuotaAccountIDs.remove(accounts[index].id)
         try? persist()
@@ -1117,6 +1273,7 @@ final class AccountsService: ObservableObject {
             break
         }
         accounts.remove(at: index)
+        setCachedIdentity(nil, for: id)
         try? vault.delete(id)
         if removeHome {
             try? homeStore.removeHome(for: id)

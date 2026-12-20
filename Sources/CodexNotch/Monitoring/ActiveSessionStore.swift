@@ -4,6 +4,7 @@ struct ActiveSessionStoreSnapshot: Equatable, Sendable {
     let activeSessions: [SessionActivity]
     let recentCompletions: [CompletedSession]
     var latestRateLimit: RolloutRateLimitObservation? = nil
+    var latestDesktopRateLimit: RolloutRateLimitObservation? = nil
 
     var latestCompletion: CompletedSession? {
         recentCompletions.first
@@ -69,11 +70,16 @@ actor ActiveSessionStore {
         let latestRateLimit = rollouts.values
             .compactMap(\.latestRateLimit)
             .max { $0.observedAt < $1.observedAt }
+        let latestDesktopRateLimit = rollouts.values
+            .compactMap(\.latestRateLimit)
+            .filter(\.isFromCodexDesktop)
+            .max { $0.observedAt < $1.observedAt }
 
         return ActiveSessionStoreSnapshot(
             activeSessions: active,
             recentCompletions: recentCompletions,
-            latestRateLimit: latestRateLimit
+            latestRateLimit: latestRateLimit,
+            latestDesktopRateLimit: latestDesktopRateLimit
         )
     }
 

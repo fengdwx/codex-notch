@@ -41,5 +41,6 @@ Record decisions here only when they affect active behavior contracts, could be 
 | [061-single-row-running-flow](061-single-row-running-flow.md) | active | `FLOATING-FLOW-061` | Make the minimal flow a single centered light, with a static fallback and brief check |
 | [062-refined-single-row-styles](062-refined-single-row-styles.md) | active | `FLOATING-STYLES-062` | Refine signature, orbit and timer with single-row marks and quiet resting states |
 | [071-account-drawer-quick-actions](071-account-drawer-quick-actions.md) | active | `ACCOUNTS-QUICK-ACTIONS-071` | Add toolbar `+` menu, per-card right-click quick actions, inline delete confirmation, standalone login window, and menu-safe hover lock |
+| [072-deterministic-desktop-auth-drift](072-deterministic-desktop-auth-drift.md) | active | `ACCOUNTS-SESSION-DRIFT-072` | Replace `reset_at` drift heuristics with deterministic `.codex-global-state` `ownerHash` identity verification, time-ordered quota merging, and one-click banner restart |
 
 New decisions must include `status`, `contract_ids`, rejected alternatives, and consequences. When a decision changes, retain the old document and point to the new one with `superseded_by`.

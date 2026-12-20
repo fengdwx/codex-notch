@@ -44,6 +44,7 @@ final class NotchViewModel: ObservableObject {
     var onOpenAccountSettings: (UUID?) -> Void
     var onDismissAccountSwitchError: () -> Void
     var onDismissAccountDrawerNotice: () -> Void
+    var onRelaunchCodexForAuthDrift: () -> Void
 
     init(
         state: NotchPresentationState = .hidden,
@@ -76,7 +77,8 @@ final class NotchViewModel: ObservableObject {
         onImportAccountAuthFile: @escaping () -> Void = {},
         onOpenAccountSettings: @escaping (UUID?) -> Void = { _ in },
         onDismissAccountSwitchError: @escaping () -> Void = {},
-        onDismissAccountDrawerNotice: @escaping () -> Void = {}
+        onDismissAccountDrawerNotice: @escaping () -> Void = {},
+        onRelaunchCodexForAuthDrift: @escaping () -> Void = {}
     ) {
         self.state = state
         self.now = now
@@ -107,6 +109,7 @@ final class NotchViewModel: ObservableObject {
         self.onOpenAccountSettings = onOpenAccountSettings
         self.onDismissAccountSwitchError = onDismissAccountSwitchError
         self.onDismissAccountDrawerNotice = onDismissAccountDrawerNotice
+        self.onRelaunchCodexForAuthDrift = onRelaunchCodexForAuthDrift
     }
 
     func bumpAccountsRevision() {
@@ -474,6 +477,7 @@ struct NotchView: View {
             onOpenAccountSettings: model.onOpenAccountSettings,
             onDismissAccountSwitchError: model.onDismissAccountSwitchError,
             onDismissAccountDrawerNotice: model.onDismissAccountDrawerNotice,
+            onRelaunchCodexForAuthDrift: model.onRelaunchCodexForAuthDrift,
             notchDisplayEnabled: notchDisplayEnabled,
             onNotchDisplayEnabledChanged: { notchDisplayEnabled = $0 }
         )
@@ -1654,6 +1658,7 @@ private struct ExpandedNotchView: View {
     let onOpenAccountSettings: (UUID?) -> Void
     let onDismissAccountSwitchError: () -> Void
     let onDismissAccountDrawerNotice: () -> Void
+    var onRelaunchCodexForAuthDrift: () -> Void = {}
     let notchDisplayEnabled: Bool
     let onNotchDisplayEnabledChanged: (Bool) -> Void
 
@@ -1732,12 +1737,14 @@ private struct ExpandedNotchView: View {
                     onImportAuthFile: onImportAccountAuthFile,
                     onOpenAccountSettings: onOpenAccountSettings,
                     onDismissError: onDismissAccountSwitchError,
-                    onDismissNotice: onDismissAccountDrawerNotice
+                    onDismissNotice: onDismissAccountDrawerNotice,
+                    onRelaunchCodex: onRelaunchCodexForAuthDrift
                 )
             } else if let sessionAuthDrift {
                 StandaloneSessionAuthDriftSection(
                     drift: sessionAuthDrift,
-                    language: language
+                    language: language,
+                    onRelaunchCodex: onRelaunchCodexForAuthDrift
                 )
             }
 

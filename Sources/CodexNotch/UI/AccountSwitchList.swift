@@ -67,6 +67,7 @@ struct AccountSwitchList: View {
     let onOpenAccountSettings: (UUID?) -> Void
     let onDismissError: () -> Void
     let onDismissNotice: () -> Void
+    var onRelaunchCodex: (() -> Void)? = nil
 
     @Environment(\.notchMotionEnabled) private var motionEnabled
 
@@ -82,7 +83,7 @@ struct AccountSwitchList: View {
         switch service.switchPhase {
         case .idle:
             return drawerNotice != nil || sessionAuthDrift != nil
-        case .switching, .failed:
+        case .switching, .relaunching, .failed:
             return true
         }
     }
@@ -116,9 +117,11 @@ struct AccountSwitchList: View {
                         switchPhase: service.switchPhase,
                         drawerNotice: drawerNotice,
                         sessionAuthDrift: sessionAuthDrift,
+                        canRetrySharedRelaunch: service.lastFailedActionWasSharedRelaunch,
                         accountNameLookup: { id in service.account(withID: id)?.shortLabel },
                         language: language,
                         onRetry: onConfirmSwitch,
+                        onRelaunchCodex: onRelaunchCodex,
                         onDismissError: onDismissError,
                         onDismissNotice: onDismissNotice
                     )
@@ -506,6 +509,7 @@ private struct AccountAnchorBar: View {
 struct StandaloneSessionAuthDriftSection: View {
     let drift: SessionAuthDrift
     let language: AppLanguage
+    var onRelaunchCodex: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -525,6 +529,7 @@ struct StandaloneSessionAuthDriftSection: View {
                 accountNameLookup: { _ in nil },
                 language: language,
                 onRetry: { _ in },
+                onRelaunchCodex: onRelaunchCodex,
                 onDismissError: {},
                 onDismissNotice: {}
             )
@@ -536,9 +541,11 @@ private struct AccountStatusBannerView: View {
     let switchPhase: AccountSwitchPhase
     var drawerNotice: AccountDrawerNotice? = nil
     var sessionAuthDrift: SessionAuthDrift? = nil
+    var canRetrySharedRelaunch = false
     let accountNameLookup: (UUID) -> String?
     let language: AppLanguage
     let onRetry: (UUID) -> Void
+    var onRelaunchCodex: (() -> Void)? = nil
     let onDismissError: () -> Void
     let onDismissNotice: () -> Void
 
@@ -569,7 +576,11 @@ private struct AccountStatusBannerView: View {
                         .accessibilityLabel(language.localized(chinese: "关闭提示", english: "Dismiss notice"))
                     }
                 } else if let sessionAuthDrift {
-                    let message = sessionAuthDrift.bannerText(language: language)
+                    let hasRestartAction = onRelaunchCodex != nil
+                    let message = sessionAuthDrift.bannerText(
+                        language: language,
+                        hasInlineRestartAction: hasRestartAction
+                    )
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
                         .foregroundStyle(NotchPalette.warning)
@@ -579,7 +590,27 @@ private struct AccountStatusBannerView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .accessibilityLabel(message)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+                    if let onRelaunchCodex {
+                        Button(action: onRelaunchCodex) {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(language.localized(chinese: "立即重启", english: "Restart"))
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(NotchPalette.primaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 20)
+                            .background(NotchPalette.warning.opacity(0.28), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .stroke(NotchPalette.warning.opacity(0.42), lineWidth: 0.5)
+                            }
+                        }
+                        .buttonStyle(NotchButtonStyle())
+                        .accessibilityLabel(language.localized(chinese: "立即重启 Codex", english: "Restart Codex now"))
+                    }
                 }
             case let .switching(targetID):
                 ProgressView()
@@ -589,6 +620,20 @@ private struct AccountStatusBannerView: View {
                     language.localized(
                         chinese: "正在切换至 \(accountNameLookup(targetID) ?? "")（重启 Codex 中）…",
                         english: "Switching to \(accountNameLookup(targetID) ?? "account") (relaunching Codex)…"
+                    )
+                )
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(NotchPalette.accent)
+                .lineLimit(1)
+                Spacer(minLength: 0)
+            case .relaunching:
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.72)
+                Text(
+                    language.localized(
+                        chinese: "正在重启 Codex 以应用当前凭据…",
+                        english: "Relaunching Codex to apply auth.json…"
                     )
                 )
                 .font(.system(size: 10.5, weight: .medium))
@@ -605,7 +650,18 @@ private struct AccountStatusBannerView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
-                if let targetID {
+                if canRetrySharedRelaunch, let onRelaunchCodex {
+                    Button(action: onRelaunchCodex) {
+                        Text(language.localized(chinese: "重试", english: "Retry"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(NotchPalette.primaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 20)
+                            .background(NotchPalette.danger.opacity(0.32), in: Capsule())
+                    }
+                    .buttonStyle(NotchButtonStyle())
+                    .accessibilityLabel(language.localized(chinese: "重试重启 Codex", english: "Retry relaunch"))
+                } else if let targetID {
                     Button {
                         onRetry(targetID)
                     } label: {
@@ -644,7 +700,7 @@ private struct AccountStatusBannerView: View {
         switch switchPhase {
         case .failed:
             return NotchPalette.danger.opacity(0.14)
-        case .switching:
+        case .switching, .relaunching:
             return NotchPalette.accent.opacity(0.12)
         case .idle:
             if let drawerNotice {
@@ -660,7 +716,7 @@ private struct AccountStatusBannerView: View {
         switch switchPhase {
         case .failed:
             return NotchPalette.danger.opacity(0.32)
-        case .switching:
+        case .switching, .relaunching:
             return NotchPalette.accent.opacity(0.28)
         case .idle:
             if let drawerNotice {

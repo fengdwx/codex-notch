@@ -49,12 +49,37 @@ struct AccountIdentity: Equatable, Sendable {
         }
         return String(data: data, encoding: .utf8)
     }
+
+    /// Compares two parsed credentials by their stable account/workspace identity
+    /// rather than mutable token bytes or `fingerprint` (which rotates on refresh).
+    func matches(_ other: AccountIdentity) -> Bool {
+        if let lhsOwner = ownerHash, let rhsOwner = other.ownerHash {
+            return lhsOwner == rhsOwner
+        }
+        if let lhsAccount = accountIdentifier, !lhsAccount.isEmpty,
+           let rhsAccount = other.accountIdentifier, !rhsAccount.isEmpty {
+            if lhsAccount != rhsAccount {
+                return false
+            }
+            if let lhsUser = userIdentifier, !lhsUser.isEmpty,
+               let rhsUser = other.userIdentifier, !rhsUser.isEmpty {
+                return lhsUser == rhsUser
+            }
+            return true
+        }
+        if let lhsEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lhsEmail.isEmpty,
+           let rhsEmail = other.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rhsEmail.isEmpty {
+            return lhsEmail.caseInsensitiveCompare(rhsEmail) == .orderedSame
+        }
+        return fingerprint == other.fingerprint
+    }
 }
 
 enum AccountIdentityParser {
     /// Reads the ChatGPT identity out of a Codex `auth.json` without touching
-    /// the network. Only the id_token payload is inspected; tokens are never
-    /// logged.
+    /// the network. Only JWT payloads are inspected; tokens are never logged.
     static func parse(_ data: Data) throws -> AccountIdentity {
         guard
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -67,12 +92,22 @@ enum AccountIdentityParser {
 
         let claims = decodeJWTPayload(idToken) ?? [:]
         let auth = claims["https://api.openai.com/auth"] as? [String: Any] ?? [:]
+        let accessClaims = (tokens["access_token"] as? String).flatMap(decodeJWTPayload) ?? [:]
+        let accessAuth = accessClaims["https://api.openai.com/auth"] as? [String: Any] ?? [:]
+        let accessProfile = accessClaims["https://api.openai.com/profile"] as? [String: Any] ?? [:]
+
         let accountIdentifier = nonEmpty(auth["chatgpt_account_id"] as? String)
+            ?? nonEmpty(accessAuth["chatgpt_account_id"] as? String)
             ?? nonEmpty(tokens["account_id"] as? String)
         let userIdentifier = nonEmpty(auth["chatgpt_user_id"] as? String)
             ?? nonEmpty(auth["user_id"] as? String)
+            ?? nonEmpty(accessAuth["chatgpt_user_id"] as? String)
+            ?? nonEmpty(accessAuth["user_id"] as? String)
         let email = nonEmpty(claims["email"] as? String)
+            ?? nonEmpty(accessClaims["email"] as? String)
+            ?? nonEmpty(accessProfile["email"] as? String)
         let planType = nonEmpty(auth["chatgpt_plan_type"] as? String)
+            ?? nonEmpty(accessAuth["chatgpt_plan_type"] as? String)
 
         return AccountIdentity(
             accountIdentifier: accountIdentifier,

@@ -1,9 +1,21 @@
 import Foundation
 
+struct RunningCodexProcess: Equatable, Sendable {
+    let pid: Int32
+    let launchDate: Date?
+}
+
+struct ProcessAccountBinding: Equatable, Sendable {
+    let pid: Int32
+    let identity: AccountIdentity
+}
+
 struct RolloutRateLimitObservation: Equatable, Sendable {
     let observedAt: Date
     let windows: [UsageWindow]
     let planType: String?
+    var threadID: String? = nil
+    var originator: String? = nil
 
     var weeklyWindow: UsageWindow? {
         windows.first { window in
@@ -19,6 +31,24 @@ struct RolloutRateLimitObservation: Equatable, Sendable {
         }
     }
 
+    var isFromCodexDesktop: Bool {
+        guard let originator = originator?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !originator.isEmpty else {
+            return true
+        }
+        return originator.caseInsensitiveCompare("Codex Desktop") == .orderedSame
+    }
+
+    func withSessionContext(threadID: String?, originator: String?) -> RolloutRateLimitObservation {
+        RolloutRateLimitObservation(
+            observedAt: observedAt,
+            windows: windows,
+            planType: planType,
+            threadID: threadID ?? self.threadID,
+            originator: originator ?? self.originator
+        )
+    }
+
     func usageSnapshot() -> UsageSnapshot {
         UsageSnapshot(
             windows: windows,
@@ -30,185 +60,483 @@ struct RolloutRateLimitObservation: Equatable, Sendable {
 }
 
 struct SessionAuthDrift: Equatable, Sendable {
-    let liveUsage: UsageSnapshot
+    let liveUsage: UsageSnapshot?
     let liveAccountID: UUID?
     let liveAccountName: String?
+    var isDesktopSignedOut: Bool = false
     let diskAccountID: UUID?
     let diskAccountName: String?
     let observedAt: Date
 
-    func bannerText(language: AppLanguage) -> String {
+    func bannerText(language: AppLanguage, hasInlineRestartAction: Bool = false) -> String {
+        if isDesktopSignedOut {
+            if let disk = diskAccountName {
+                return language.localized(
+                    chinese: hasInlineRestartAction
+                        ? "Codex 尚未登录，凭据已切至 \(disk)"
+                        : "Codex 尚未登录，凭据已切至 \(disk)（重启 Codex 生效）",
+                    english: hasInlineRestartAction
+                        ? "Codex signed out · auth.json is \(disk)"
+                        : "Codex signed out · auth.json is \(disk) (restart Codex)"
+                )
+            }
+            return language.localized(
+                chinese: hasInlineRestartAction
+                    ? "Codex 尚未登录，磁盘凭据已就绪"
+                    : "Codex 尚未登录，磁盘凭据已就绪（重启 Codex 生效）",
+                english: hasInlineRestartAction
+                    ? "Codex signed out · auth.json updated"
+                    : "Codex signed out · auth.json updated (restart Codex)"
+            )
+        }
+
         switch (liveAccountName, diskAccountName) {
         case let (live?, disk?):
             return language.localized(
-                chinese: "运行中为 \(live)，凭据已切至 \(disk)（重启 Codex 生效）",
-                english: "Running \(live) · auth.json is \(disk) (restart Codex)"
+                chinese: hasInlineRestartAction
+                    ? "运行中为 \(live)，凭据已切至 \(disk)"
+                    : "运行中为 \(live)，凭据已切至 \(disk)（重启 Codex 生效）",
+                english: hasInlineRestartAction
+                    ? "Running \(live) · auth.json is \(disk)"
+                    : "Running \(live) · auth.json is \(disk) (restart Codex)"
             )
         case let (live?, nil):
             return language.localized(
-                chinese: "运行中为 \(live)，磁盘凭据已变更（重启 Codex 生效）",
-                english: "Running \(live) · auth.json changed (restart Codex)"
+                chinese: hasInlineRestartAction
+                    ? "运行中为 \(live)，磁盘凭据已变更"
+                    : "运行中为 \(live)，磁盘凭据已变更（重启 Codex 生效）",
+                english: hasInlineRestartAction
+                    ? "Running \(live) · auth.json changed"
+                    : "Running \(live) · auth.json changed (restart Codex)"
             )
         case let (nil, disk?):
             return language.localized(
-                chinese: "运行中账号与凭据 \(disk) 不一致（重启 Codex 生效）",
-                english: "Live session differs from \(disk) (restart Codex)"
+                chinese: hasInlineRestartAction
+                    ? "运行中账号与凭据 \(disk) 不一致"
+                    : "运行中账号与凭据 \(disk) 不一致（重启 Codex 生效）",
+                english: hasInlineRestartAction
+                    ? "Live session differs from \(disk)"
+                    : "Live session differs from \(disk) (restart Codex)"
             )
         case (nil, nil):
             return language.localized(
-                chinese: "运行中账号与磁盘凭据不一致（重启 Codex 生效）",
-                english: "Live session differs from auth.json (restart Codex)"
+                chinese: hasInlineRestartAction
+                    ? "运行中账号与磁盘凭据不一致"
+                    : "运行中账号与磁盘凭据不一致（重启 Codex 生效）",
+                english: hasInlineRestartAction
+                    ? "Live session differs from auth.json"
+                    : "Live session differs from auth.json (restart Codex)"
             )
         }
     }
 }
 
+/// Deterministic identity-based detector for split-brain sessions where a
+/// running Codex Desktop (`com.openai.codex`) process holds a different
+/// account in memory than disk `~/.codex/auth.json`.
+///
+/// Never compares mutable rate-limit `reset_at` timestamps or treats same-account
+/// OAuth token refreshes (`auth.json` mtime updates) as account switches.
 enum SessionAuthDriftResolver {
-    static let resetMatchTolerance: TimeInterval = 120
-    static let authModificationGraceInterval: TimeInterval = 1
+    static let launchClockTolerance: TimeInterval = 2
+    static let startupFlushGraceInterval: TimeInterval = 15
+    static let threadCreationGraceInterval: TimeInterval = 1
 
     struct Resolution: Equatable, Sendable {
         let drift: SessionAuthDrift?
-        let needsFreshAPIUsage: Bool
+        let updatedProcessBinding: ProcessAccountBinding?
     }
 
     static func resolve(
-        sharedAuthUsage: UsageSnapshot?,
-        sharedAuthModifiedAt: Date?,
+        runningProcess: RunningCodexProcess?,
+        diskIdentity: AccountIdentity?,
+        effectiveAuthChangedAt: Date?,
         diskAccount: AccountProfile?,
-        rolloutRateLimit: RolloutRateLimitObservation?,
+        desktopSnapshot: CodexDesktopAuthSnapshot,
+        previousProcessBinding: ProcessAccountBinding?,
         accounts: [AccountProfile],
-        codexAppLaunchDate: Date? = nil
+        accountIdentities: [UUID: AccountIdentity] = [:],
+        latestDesktopRollout: RolloutRateLimitObservation? = nil,
+        now: Date = .now
     ) -> Resolution {
-        guard let sharedAuthUsage,
-              let sharedAuthModifiedAt,
-              let rolloutRateLimit,
-              !rolloutRateLimit.windows.isEmpty else {
-            return Resolution(drift: nil, needsFreshAPIUsage: false)
+        guard let runningProcess else {
+            return Resolution(drift: nil, updatedProcessBinding: nil)
         }
 
-        // Only consider rollout events emitted strictly after auth.json was
-        // modified; older rollouts may simply belong to a previous account
-        // before a normal switch.
-        guard rolloutRateLimit.observedAt > sharedAuthModifiedAt.addingTimeInterval(authModificationGraceInterval) else {
-            return Resolution(drift: nil, needsFreshAPIUsage: false)
+        let activeBinding: ProcessAccountBinding? =
+            (previousProcessBinding?.pid == runningProcess.pid) ? previousProcessBinding : nil
+
+        guard let diskIdentity else {
+            return Resolution(drift: nil, updatedProcessBinding: activeBinding)
         }
 
-        // If Codex Desktop relaunched after auth.json was updated and no newer
-        // rollout event has been emitted since that launch, assume the freshly
-        // restarted app loaded the updated auth.json.
-        if let codexAppLaunchDate,
-           codexAppLaunchDate > sharedAuthModifiedAt,
-           rolloutRateLimit.observedAt < codexAppLaunchDate {
-            return Resolution(drift: nil, needsFreshAPIUsage: false)
-        }
+        let launchedAfterAuthChange: Bool = {
+            guard let launchDate = runningProcess.launchDate,
+                  let effectiveAuthChangedAt else {
+                return false
+            }
+            return launchDate >= effectiveAuthChangedAt.addingTimeInterval(-launchClockTolerance)
+        }()
 
-        let weeklyStatus = compareWindow(
-            rolloutWindow: rolloutRateLimit.weeklyWindow,
-            apiWindow: sharedAuthUsage.weeklyWindow,
-            observedAt: rolloutRateLimit.observedAt,
-            apiFetchedAt: sharedAuthUsage.fetchedAt
+        // 1. Hard proof from a brand-new `Codex Desktop` thread created strictly
+        // after both Codex launched and `auth.json` last changed identity/mtime.
+        let postSwitchCutoff = max(
+            runningProcess.launchDate ?? .distantPast,
+            effectiveAuthChangedAt ?? .distantPast
         )
-        let fiveHourStatus = compareWindow(
-            rolloutWindow: rolloutRateLimit.fiveHourWindow,
-            apiWindow: sharedAuthUsage.fiveHourWindow,
-            observedAt: rolloutRateLimit.observedAt,
-            apiFetchedAt: sharedAuthUsage.fetchedAt
-        )
+        if let thread = desktopSnapshot.latestDesktopThreadCreation,
+           thread.createdAt > postSwitchCutoff.addingTimeInterval(threadCreationGraceInterval) {
+            let threadIdentity = AccountIdentity(
+                accountIdentifier: thread.creatorAccountID,
+                userIdentifier: thread.creatorUserID,
+                email: nil,
+                planType: nil,
+                fingerprint: thread.creatorAccountID
+            )
+            if identitiesMatch(desktop: threadIdentity, disk: diskIdentity) {
+                return Resolution(
+                    drift: nil,
+                    updatedProcessBinding: ProcessAccountBinding(
+                        pid: runningProcess.pid,
+                        identity: diskIdentity
+                    )
+                )
+            }
 
-        if weeklyStatus == .diverged || fiveHourStatus == .diverged {
-            let matchedLiveAccount = matchAccount(
-                for: rolloutRateLimit,
-                in: accounts,
-                excluding: diskAccount?.id
+            let matchedLive = matchSavedAccount(
+                ownerHash: threadIdentity.ownerHash,
+                accountIdentifier: thread.creatorAccountID,
+                accounts: accounts,
+                accountIdentities: accountIdentities,
+                excludingAccountID: diskAccount?.id
+            )
+            let resolvedIdentity = matchedLive.flatMap { accountIdentities[$0.id] } ?? threadIdentity
+            let liveUsage = resolveDriftLiveUsage(
+                runningProcess: runningProcess,
+                liveAccount: matchedLive,
+                latestDesktopRollout: latestDesktopRollout
             )
             return Resolution(
                 drift: SessionAuthDrift(
-                    liveUsage: rolloutRateLimit.usageSnapshot(),
-                    liveAccountID: matchedLiveAccount?.id,
-                    liveAccountName: matchedLiveAccount?.shortLabel,
+                    liveUsage: liveUsage,
+                    liveAccountID: matchedLive?.id,
+                    liveAccountName: matchedLive?.shortLabel,
+                    isDesktopSignedOut: false,
                     diskAccountID: diskAccount?.id,
                     diskAccountName: diskAccount?.shortLabel,
-                    observedAt: rolloutRateLimit.observedAt
+                    observedAt: thread.createdAt
                 ),
-                needsFreshAPIUsage: false
+                updatedProcessBinding: ProcessAccountBinding(
+                    pid: runningProcess.pid,
+                    identity: resolvedIdentity
+                )
             )
         }
 
-        let needsFreshAPI = weeklyStatus == .needsFreshAPI || fiveHourStatus == .needsFreshAPI
-        return Resolution(drift: nil, needsFreshAPIUsage: needsFreshAPI)
+        // 2. Startup boot race protection: when Codex Desktop relaunched after
+        // `auth.json` was written, Electron may still hold the previous account's
+        // `electron-renderer-content-owner` in `.codex-global-state` for a few
+        // seconds until `app-server` finishes reading `auth.json` and flushes it.
+        if launchedAfterAuthChange {
+            let withinStartupGrace: Bool = {
+                guard let launchDate = runningProcess.launchDate else { return false }
+                return now.timeIntervalSince(launchDate) < startupFlushGraceInterval
+            }()
+            let desktopStatePredatesLaunch: Bool = {
+                guard let launchDate = runningProcess.launchDate else { return false }
+                guard let stateModifiedAt = desktopSnapshot.stateModifiedAt else { return true }
+                return stateModifiedAt < launchDate.addingTimeInterval(1)
+            }()
+            if withinStartupGrace || desktopStatePredatesLaunch {
+                return Resolution(
+                    drift: nil,
+                    updatedProcessBinding: ProcessAccountBinding(
+                        pid: runningProcess.pid,
+                        identity: diskIdentity
+                    )
+                )
+            }
+        }
+
+        // 3. Primary persistent truth: Codex Desktop's `electron-renderer-content-owner`
+        // in `.codex-global-state.sqlite` / `.codex-global-state.json`.
+        switch desktopSnapshot.ownerState {
+        case let .account(ownerHash, snapshotAccountID, snapshotUserID):
+            let matchedProfile = matchSavedAccount(
+                ownerHash: ownerHash,
+                accountIdentifier: snapshotAccountID,
+                accounts: accounts,
+                accountIdentities: accountIdentities,
+                excludingAccountID: nil
+            )
+            let resolvedLiveAcctID = snapshotAccountID ?? matchedProfile?.accountIdentifier
+            let desktopIdentity = matchedProfile.flatMap { profile -> AccountIdentity? in
+                guard let id = accountIdentities[profile.id],
+                      id.ownerHash == nil || id.ownerHash == ownerHash else {
+                    return nil
+                }
+                return id
+            } ?? AccountIdentity(
+                accountIdentifier: resolvedLiveAcctID,
+                userIdentifier: snapshotUserID,
+                email: matchedProfile?.email,
+                planType: matchedProfile?.planType,
+                fingerprint: ownerHash
+            )
+
+            let matchesDisk: Bool = {
+                if let diskOwner = diskIdentity.ownerHash {
+                    return diskOwner == ownerHash
+                }
+                if let resolvedLiveAcctID, !resolvedLiveAcctID.isEmpty,
+                   let diskAcct = diskIdentity.accountIdentifier, !diskAcct.isEmpty {
+                    return resolvedLiveAcctID == diskAcct
+                }
+                if let matchedProfile, let diskAccount {
+                    return matchedProfile.id == diskAccount.id
+                }
+                if let activeBinding {
+                    return activeBinding.identity.matches(diskIdentity)
+                }
+                return true
+            }()
+
+            if matchesDisk {
+                return Resolution(
+                    drift: nil,
+                    updatedProcessBinding: ProcessAccountBinding(
+                        pid: runningProcess.pid,
+                        identity: diskIdentity
+                    )
+                )
+            }
+
+            let liveAccount = (matchedProfile?.id == diskAccount?.id) ? nil : matchedProfile
+            let liveUsage = resolveDriftLiveUsage(
+                runningProcess: runningProcess,
+                liveAccount: liveAccount,
+                latestDesktopRollout: latestDesktopRollout
+            )
+            return Resolution(
+                drift: SessionAuthDrift(
+                    liveUsage: liveUsage,
+                    liveAccountID: liveAccount?.id,
+                    liveAccountName: liveAccount?.shortLabel,
+                    isDesktopSignedOut: false,
+                    diskAccountID: diskAccount?.id,
+                    diskAccountName: diskAccount?.shortLabel,
+                    observedAt: desktopSnapshot.stateModifiedAt ?? effectiveAuthChangedAt ?? now
+                ),
+                updatedProcessBinding: ProcessAccountBinding(
+                    pid: runningProcess.pid,
+                    identity: desktopIdentity
+                )
+            )
+
+        case .signedOut:
+            return Resolution(
+                drift: SessionAuthDrift(
+                    liveUsage: nil,
+                    liveAccountID: nil,
+                    liveAccountName: nil,
+                    isDesktopSignedOut: true,
+                    diskAccountID: diskAccount?.id,
+                    diskAccountName: diskAccount?.shortLabel,
+                    observedAt: desktopSnapshot.stateModifiedAt ?? effectiveAuthChangedAt ?? now
+                ),
+                updatedProcessBinding: activeBinding
+            )
+
+        case .unknown:
+            // 4. Fallback for minimal/legacy environments without `.codex-global-state`:
+            // rely on the observed PID-to-AccountIdentity binding. Same-account token
+            // refreshes preserve `identity.matches(diskIdentity)` and never trigger drift.
+            guard let activeBinding else {
+                return Resolution(
+                    drift: nil,
+                    updatedProcessBinding: ProcessAccountBinding(
+                        pid: runningProcess.pid,
+                        identity: diskIdentity
+                    )
+                )
+            }
+
+            if activeBinding.identity.matches(diskIdentity) {
+                return Resolution(
+                    drift: nil,
+                    updatedProcessBinding: ProcessAccountBinding(
+                        pid: runningProcess.pid,
+                        identity: diskIdentity
+                    )
+                )
+            }
+
+            let matchedLive = matchSavedAccount(
+                ownerHash: activeBinding.identity.ownerHash,
+                accountIdentifier: activeBinding.identity.accountIdentifier,
+                accounts: accounts,
+                accountIdentities: accountIdentities,
+                excludingAccountID: diskAccount?.id
+            )
+            let liveUsage = resolveDriftLiveUsage(
+                runningProcess: runningProcess,
+                liveAccount: matchedLive,
+                latestDesktopRollout: latestDesktopRollout
+            )
+            return Resolution(
+                drift: SessionAuthDrift(
+                    liveUsage: liveUsage,
+                    liveAccountID: matchedLive?.id,
+                    liveAccountName: matchedLive?.shortLabel,
+                    isDesktopSignedOut: false,
+                    diskAccountID: diskAccount?.id,
+                    diskAccountName: diskAccount?.shortLabel,
+                    observedAt: effectiveAuthChangedAt ?? now
+                ),
+                updatedProcessBinding: activeBinding
+            )
+        }
     }
 
-    private enum WindowComparisonStatus {
-        case matched
-        case diverged
-        case needsFreshAPI
-        case inconclusive
+    // MARK: - Helpers
+
+    private static func identitiesMatch(desktop: AccountIdentity, disk: AccountIdentity) -> Bool {
+        if let lhsOwner = desktop.ownerHash, let rhsOwner = disk.ownerHash {
+            return lhsOwner == rhsOwner
+        }
+        if let lhsAccount = desktop.accountIdentifier, !lhsAccount.isEmpty,
+           let rhsAccount = disk.accountIdentifier, !rhsAccount.isEmpty {
+            if lhsAccount != rhsAccount { return false }
+            if let lhsUser = desktop.userIdentifier, !lhsUser.isEmpty,
+               let rhsUser = disk.userIdentifier, !rhsUser.isEmpty {
+                return lhsUser == rhsUser
+            }
+            return true
+        }
+        return desktop.matches(disk)
     }
 
-    private static func compareWindow(
-        rolloutWindow: UsageWindow?,
-        apiWindow: UsageWindow?,
-        observedAt: Date,
-        apiFetchedAt: Date
-    ) -> WindowComparisonStatus {
-        guard let rolloutWindow,
-              let apiWindow,
-              let rolloutReset = rolloutWindow.resetAt,
-              let apiReset = apiWindow.resetAt else {
-            return .inconclusive
-        }
-
-        if abs(rolloutReset.timeIntervalSince(apiReset)) <= resetMatchTolerance {
-            return .matched
-        }
-
-        // Ignore natural window rollovers where the older observation's window
-        // expired before the newer observation was recorded.
-        if apiReset <= observedAt, rolloutReset > apiReset {
-            return .inconclusive
-        }
-        if rolloutReset <= apiFetchedAt, apiReset > rolloutReset {
-            return .inconclusive
-        }
-
-        // Unused (0%) windows often carry a rolling placeholder `reset_at`
-        // (`now + windowDuration`). Avoid false positives when a single account
-        // transitions from 0% to >0% between an older API poll and a newer turn.
-        if rolloutWindow.usedPercent == 0, apiWindow.usedPercent == 0 {
-            return .inconclusive
-        }
-        if apiWindow.usedPercent == 0 {
-            return observedAt > apiFetchedAt ? .needsFreshAPI : .diverged
-        }
-        if rolloutWindow.usedPercent == 0 {
-            return apiFetchedAt > observedAt ? .inconclusive : .diverged
-        }
-
-        return .diverged
-    }
-
-    private static func matchAccount(
-        for observation: RolloutRateLimitObservation,
-        in accounts: [AccountProfile],
-        excluding diskAccountID: UUID?
+    private static func matchSavedAccount(
+        ownerHash: String?,
+        accountIdentifier: String?,
+        accounts: [AccountProfile],
+        accountIdentities: [UUID: AccountIdentity],
+        excludingAccountID: UUID?
     ) -> AccountProfile? {
-        let candidates = accounts.filter { account in
-            guard account.id != diskAccountID, let quota = account.quota else { return false }
-            if let rolloutWeeklyReset = observation.weeklyWindow?.resetAt,
-               let accountWeeklyReset = quota.secondaryResetsAt {
-                return abs(rolloutWeeklyReset.timeIntervalSince(accountWeeklyReset)) <= resetMatchTolerance
+        if let ownerHash, !ownerHash.isEmpty {
+            let ownerMatches = accounts.filter { profile in
+                guard profile.id != excludingAccountID else { return false }
+                return accountIdentities[profile.id]?.ownerHash == ownerHash
             }
-            if let rolloutFiveHour = observation.fiveHourWindow,
-               rolloutFiveHour.usedPercent > 0,
-               let rolloutFiveReset = rolloutFiveHour.resetAt,
-               let accountFiveUsed = quota.primaryUsedPercent,
-               accountFiveUsed > 0,
-               let accountFiveReset = quota.primaryResetsAt {
-                return abs(rolloutFiveReset.timeIntervalSince(accountFiveReset)) <= resetMatchTolerance
+            if ownerMatches.count == 1 {
+                return ownerMatches[0]
             }
-            return false
         }
-        return candidates.count == 1 ? candidates[0] : nil
+
+        if let accountIdentifier = accountIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !accountIdentifier.isEmpty {
+            let idMatches = accounts.filter { profile in
+                guard profile.id != excludingAccountID else { return false }
+                return profile.accountIdentifier == accountIdentifier
+                    || accountIdentities[profile.id]?.accountIdentifier == accountIdentifier
+            }
+            if idMatches.count == 1 {
+                return idMatches[0]
+            }
+        }
+
+        return nil
+    }
+
+    private static func resolveDriftLiveUsage(
+        runningProcess: RunningCodexProcess,
+        liveAccount: AccountProfile?,
+        latestDesktopRollout: RolloutRateLimitObservation?
+    ) -> UsageSnapshot? {
+        let validDesktopRollout: RolloutRateLimitObservation? = {
+            guard let rollout = latestDesktopRollout,
+                  !rollout.windows.isEmpty,
+                  rollout.isFromCodexDesktop else {
+                return nil
+            }
+            if let launchDate = runningProcess.launchDate,
+               rollout.observedAt < launchDate.addingTimeInterval(-launchClockTolerance) {
+                return nil
+            }
+            return rollout
+        }()
+
+        let savedQuotaSnapshot: (snapshot: UsageSnapshot, checkedAt: Date)? = {
+            guard let quota = liveAccount?.quota else {
+                return nil
+            }
+            let preview = quota.previewUsageSnapshot(preservingResetCreditsFrom: nil)
+            let stripped = UsageSnapshot(
+                windows: preview.windows,
+                resetCreditsAvailable: nil,
+                resetCredits: [],
+                fetchedAt: quota.checkedAt ?? preview.fetchedAt
+            )
+            return (stripped, quota.checkedAt ?? .distantPast)
+        }()
+
+        switch (validDesktopRollout, savedQuotaSnapshot) {
+        case let (rollout?, saved?):
+            return rollout.observedAt >= saved.checkedAt
+                ? rollout.usageSnapshot()
+                : saved.snapshot
+        case let (rollout?, nil):
+            return rollout.usageSnapshot()
+        case let (nil, saved?):
+            return saved.snapshot
+        case (nil, nil):
+            return nil
+        }
+    }
+}
+
+/// Time-ordered quota merger that uses rollout `rate_limits` solely for
+/// intra-poll live turn responsiveness, always yielding back to `/wham/usage`
+/// once a fresher HTTP snapshot arrives.
+enum EffectiveUsageResolver {
+    static func resolve(
+        apiUsage: UsageSnapshot?,
+        latestRollout: RolloutRateLimitObservation?,
+        drift: SessionAuthDrift?,
+        lastIdentityChangeAt: Date? = nil
+    ) -> UsageSnapshot? {
+        if let drift {
+            return drift.liveUsage
+        }
+        guard let apiUsage else {
+            return nil
+        }
+        guard let latestRollout,
+              !latestRollout.windows.isEmpty,
+              latestRollout.observedAt > apiUsage.fetchedAt,
+              latestRollout.observedAt > (lastIdentityChangeAt ?? .distantPast) else {
+            return apiUsage
+        }
+
+        var mergedWindows: [UsageWindow] = []
+        var usedRolloutKinds = Set<Int>()
+        for apiWindow in apiUsage.windows {
+            if let index = latestRollout.windows.firstIndex(where: { $0.kind == apiWindow.kind }) {
+                mergedWindows.append(latestRollout.windows[index])
+                usedRolloutKinds.insert(index)
+            } else {
+                mergedWindows.append(apiWindow)
+            }
+        }
+        for (index, rolloutWindow) in latestRollout.windows.enumerated() where !usedRolloutKinds.contains(index) {
+            mergedWindows.append(rolloutWindow)
+        }
+
+        return UsageSnapshot(
+            windows: mergedWindows,
+            resetCreditsAvailable: apiUsage.resetCreditsAvailable,
+            resetCredits: apiUsage.resetCredits,
+            fetchedAt: latestRollout.observedAt
+        )
     }
 }

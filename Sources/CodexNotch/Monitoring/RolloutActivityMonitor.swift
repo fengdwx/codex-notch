@@ -17,6 +17,7 @@ final class RolloutActivityMonitor {
     private var cursors: [URL: FileCursor] = [:]
     private var eventsByFile: [URL: [RolloutEvent]] = [:]
     private var isSubagentByFile: [URL: Bool] = [:]
+    private var sessionMetaByFile: [URL: (threadID: String, originator: String?)] = [:]
     private var latestRateLimitByFile: [URL: RolloutRateLimitObservation] = [:]
     private var completionDatesByFile: [URL: [String: Date]] = [:]
     private var pendingScan: DispatchWorkItem?
@@ -216,6 +217,7 @@ final class RolloutActivityMonitor {
                 || (fingerprints[url].map { $0.inode != fingerprint.inode } ?? false) {
                 eventsByFile[url] = []
                 isSubagentByFile[url] = false
+                sessionMetaByFile[url] = nil
                 latestRateLimitByFile[url] = nil
                 cursor = FileCursor()
             }
@@ -226,16 +228,25 @@ final class RolloutActivityMonitor {
             if !lines.isEmpty {
                 var newEvents: [RolloutEvent] = []
                 var isSubagent = isSubagentByFile[url] ?? false
+                var sessionMeta = sessionMetaByFile[url]
                 var latestRateLimit = latestRateLimitByFile[url]
                 for line in lines {
                     guard let record = RolloutEventParser.parseRecord(line) else { continue }
                     switch record {
                     case let .event(event):
                         switch event.kind {
-                        case .sessionMeta:
+                        case let .sessionMeta(threadID, _, originator):
                             isSubagent = false
+                            sessionMeta = (threadID: threadID, originator: originator)
+                            if let existing = latestRateLimit {
+                                latestRateLimit = existing.withSessionContext(
+                                    threadID: threadID,
+                                    originator: originator
+                                )
+                            }
                         case .subagentSessionMeta:
                             isSubagent = true
+                            sessionMeta = nil
                             latestRateLimit = nil
                         case .taskStarted, .taskCompleted, .turnAborted:
                             break
@@ -243,8 +254,12 @@ final class RolloutActivityMonitor {
                         newEvents.append(event)
                     case let .rateLimit(observation):
                         guard !isSubagent else { continue }
-                        if latestRateLimit.map({ observation.observedAt >= $0.observedAt }) ?? true {
-                            latestRateLimit = observation
+                        let contextualized = observation.withSessionContext(
+                            threadID: sessionMeta?.threadID,
+                            originator: sessionMeta?.originator
+                        )
+                        if latestRateLimit.map({ contextualized.observedAt >= $0.observedAt }) ?? true {
+                            latestRateLimit = contextualized
                         }
                     }
                 }
@@ -252,6 +267,7 @@ final class RolloutActivityMonitor {
                     eventsByFile[url, default: []].append(contentsOf: newEvents)
                 }
                 isSubagentByFile[url] = isSubagent
+                sessionMetaByFile[url] = sessionMeta
                 latestRateLimitByFile[url] = latestRateLimit
             }
 
@@ -284,6 +300,7 @@ final class RolloutActivityMonitor {
         guard eventsByFile.removeValue(forKey: url) != nil
             || latestRateLimitByFile.removeValue(forKey: url) != nil else { return }
         isSubagentByFile.removeValue(forKey: url)
+        sessionMetaByFile.removeValue(forKey: url)
         latestRateLimitByFile.removeValue(forKey: url)
         cursors.removeValue(forKey: url)
         fingerprints.removeValue(forKey: url)

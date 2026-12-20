@@ -4038,3 +4038,73 @@ contracts:
     supersedes: []
     superseded_by: null
     last_verified_commit: null
+
+  - id: ACCOUNTS-SESSION-DRIFT-072
+    title: Deterministic desktop session auth drift detection, time-ordered quota merging, and one-click banner restart
+    status: active
+    statement: >-
+      Preserve all shared-home switching, project continuation, reactive OAuth
+      401 refresh, quick account drawer actions, non-activating `NotchPanel`,
+      and `0700`/`0600` privacy guarantees in `ACCOUNTS-SHARED-HOME-065`,
+      `ACCOUNTS-PROJECT-CONTINUATION-067`, `ACCOUNTS-AUTH-REFRESH-070`, and
+      `ACCOUNTS-QUICK-ACTIONS-071`. Detect split-brain session auth drift
+      deterministically by comparing the running Codex Desktop
+      (`com.openai.codex`) process's authoritative identity
+      (`electron-renderer-content-owner` SHA-256 `[userId, accountId]` owner
+      hash and `account-section-import-owner` mapping read-only from
+      `.codex-global-state.sqlite` or `.codex-global-state.json`, newly created
+      post-switch `"Codex Desktop"` thread `creator_account_id` in
+      `state_5.sqlite`, and PID-bound `AccountIdentity` fallback) against
+      `~/.codex/auth.json`'s `AccountIdentity`, never by comparing mutable
+      rate-limit `reset_at` timestamps or treating same-account OAuth token
+      refreshes (`auth.json` mtime updates) as switches. Report zero drift when
+      `com.openai.codex` is not running or during the `15s` startup boot flush
+      grace when Codex Desktop launched after `auth.json` changed. Tag rollout
+      `rate_limits` observations with `session_meta.originator` (ignoring
+      subagents); when aligned (`drift == nil`), `/wham/usage` is authoritative
+      and rollout windows overlay `apiUsage` only while `rollout.observedAt >
+      apiUsage.fetchedAt` (preserving `resetCredits`); when drifted (`drift !=
+      nil`), disable reset credits, display the running desktop account's
+      freshest `"Codex Desktop"` rollout or Vault `AccountQuota` (isolating
+      `codex_cli_rs` rollouts and disk account API usage), and render an amber
+      status banner with a one-click `立即重启` (`Restart`) button that safely
+      quits and relaunches Codex Desktop against `~/.codex/auth.json` while
+      preserving shutdown-rotated outgoing tokens in Vault.
+    rationale: >-
+      Rate-limit `reset_at` timestamps are mutable server state (shifting on
+      early server-side weekly resets, reset credits, or 0% placeholders) and
+      `auth.json` mtimes advance on routine OAuth token refreshes. Using
+      deterministic `ownerHash`/`accountId` identity eliminates false mismatch
+      warnings and stale rollout quota overrides while catching true external
+      `auth.json` switches immediately before tokens are spent on the wrong
+      account.
+    source: user-reported-incident
+    owner: project-maintainer
+    risk: high
+    scope:
+      include: [session-auth-drift, codex-global-state-reader, effective-usage-merging, drift-restart-banner]
+      exclude: [per-account-codex-home, compact-notch-geometry, oauth-refresh-protocol, release-publishing]
+    examples:
+      positive: >-
+        When `ioueva527` auto-refreshes `auth.json` overnight and OpenAI shifts
+        its weekly `reset_at` forward by 51 hours while the latest local rollout
+        is 11 hours old, CodexNotch reports zero drift and shows live
+        `/wham/usage` quota; when `codex login` externally switches `auth.json`
+        to `beta` while Codex Desktop is running `alpha`, CodexNotch detects
+        `运行中为 alpha，凭据已切至 beta` within seconds before any turn runs and
+        clicking `立即重启` relaunches Codex Desktop into `beta` and clears the
+        banner.
+      negative: >-
+        Inferring account mismatch from `reset_at` differences, treating
+        same-account OAuth token refreshes as account switches, overriding fresher
+        `/wham/usage` snapshots with older rollout logs, clearing desktop drift
+        when a terminal `codex_cli_rs` session runs, reporting drift while
+        `com.openai.codex` is closed, or losing an outgoing account's
+        shutdown-rotated token during `立即重启`.
+    guards:
+      - Tests/CodexNotchTests/SessionAuthSyncTests.swift
+      - docs/decisions/072-deterministic-desktop-auth-drift.md
+      - "manual: verify on physical Mac hardware that single-account operation shows live quota with no false drift banner, and external `auth.json` switching triggers the amber banner with a working `立即重启` button"
+    supersedes: []
+    superseded_by: null
+    last_verified_commit: null
