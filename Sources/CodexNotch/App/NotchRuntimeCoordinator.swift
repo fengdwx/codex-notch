@@ -49,6 +49,24 @@ final class NotchRuntimeCoordinator {
     private let presentBrowserLoginHandler: (AccountsService, AppLanguage) -> Void
     private let openSettingsHandler: (NotchSettingsView.SettingsTab, UUID?) -> Void
     private let openAuthFilePanelHandler: (@escaping (URL?) -> Void) -> Void
+    private let screensProvider: () -> [NSScreen]
+    private var primaryDisplayID: UInt32?
+    private var additionalSurfaces: [UInt32: DisplaySurface] = [:]
+    private weak var hoveredWindow: NotchWindowController?
+
+    private struct DisplaySurface {
+        let window: NotchWindowController
+        let model: NotchViewModel
+        let accountHoverObservation: AnyCancellable?
+    }
+
+    private static func displayID(_ screen: NSScreen) -> UInt32? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    private var allViewModels: [NotchViewModel] {
+        [viewModel] + additionalSurfaces.values.map(\.model)
+    }
     private let titleReadQueue = DispatchQueue(
         label: "com.david.codexnotch.thread-title-read",
         qos: .utility
@@ -134,6 +152,7 @@ final class NotchRuntimeCoordinator {
         standaloneCodexLauncher: CodexLaunching = LiveCodexLauncher(),
         userDefaults: UserDefaults = .standard,
         viewModel: NotchViewModel = NotchViewModel(),
+        screensProvider: @escaping () -> [NSScreen] = { NSScreen.screens },
         resetDialogs: ResetCreditDialogPresenter = ResetCreditDialogPresenter(),
         accountsService: AccountsService? = nil,
         notificationCenter: NotificationCenter = .default,
@@ -154,6 +173,7 @@ final class NotchRuntimeCoordinator {
         self.standaloneCodexLauncher = standaloneCodexLauncher
         self.userDefaults = userDefaults
         self.viewModel = viewModel
+        self.screensProvider = screensProvider
         self.resetDialogs = resetDialogs
         self.accountsService = accountsService
         self.notificationCenter = notificationCenter
@@ -215,79 +235,11 @@ final class NotchRuntimeCoordinator {
             self?.toggleNotchDisplay()
         }
 
-        viewModel.onOpenThread = { [weak self] threadID in
-            self?.openThread(threadID)
-        }
-        viewModel.onActivateChatGPT = { [weak self] in
-            self?.activateChatGPT()
-        }
-        viewModel.onHoverChanged = { [weak self] hovered in
-            self?.setHovered(hovered)
-        }
-        viewModel.accountsService = accountsService
-        viewModel.onResetScheduleExpandedChanged = { [weak self] isExpanded in
-            self?.setResetScheduleExpanded(isExpanded)
-        }
-        viewModel.onUseResetCredit = { [weak self] credit in
-            Task { @MainActor [weak self] in self?.useResetCredit(credit) }
-        }
-        viewModel.onAccountDrawerExpandedChanged = { [weak self] isExpanded in
-            self?.setAccountDrawerExpanded(isExpanded)
-        }
-        viewModel.onAccountPickerFilterChanged = { [weak self] filter in
-            self?.setAccountPickerFilter(filter)
-        }
-        viewModel.onAccountCardConfirmationChanged = { [weak self] confirmation in
-            self?.setAccountCardConfirmation(confirmation, fromMenu: false)
-        }
-        viewModel.onRequestMenuAccountCardConfirmation = { [weak self] confirmation in
-            self?.setAccountCardConfirmation(confirmation, fromMenu: true)
-        }
-        viewModel.onConfirmAccountSwitch = { [weak self] id in
-            self?.confirmAccountSwitch(id)
-        }
-        viewModel.onConfirmAccountDelete = { [weak self] id in
-            self?.confirmAccountDelete(id)
-        }
-        viewModel.onRefreshAllAccountQuotas = { [weak self] in
-            self?.refreshAllAccountQuotas()
-        }
-        viewModel.onRefreshSingleAccountQuota = { [weak self] id in
-            self?.refreshSingleAccountQuota(id)
-        }
-        viewModel.onAddAccountByBrowserLogin = { [weak self] in
-            self?.addAccountByBrowserLogin()
-        }
-        viewModel.onAdoptLocalAccountLogin = { [weak self] in
-            self?.adoptLocalAccountLogin()
-        }
-        viewModel.onImportAccountAuthFile = { [weak self] in
-            self?.importAccountAuthFile()
-        }
-        viewModel.onOpenAccountSettings = { [weak self] accountID in
-            self?.openAccountSettings(editingAccountID: accountID)
-        }
-        viewModel.onDismissAccountSwitchError = { [weak self] in
-            self?.dismissAccountSwitchError()
-        }
-        viewModel.onDismissAccountDrawerNotice = { [weak self] in
-            self?.dismissAccountDrawerNotice()
-        }
-        viewModel.onRelaunchCodexForAuthDrift = { [weak self] in
-            self?.relaunchCodexForAuthDrift()
-        }
+        configureSurface(windowController, model: viewModel)
         observeAccountsService()
-
         windowController.onScreenParametersChanged = { [weak self] in
             self?.render()
         }
-        windowController.onOpenThread = { [weak self] threadID in
-            self?.openThread(threadID)
-        }
-        windowController.onActivateChatGPT = { [weak self] in
-            self?.activateChatGPT()
-        }
-        windowController.setRootView(NotchView(model: viewModel))
 
         frontmostMonitor.onChange = { [weak self] isFrontmost in
             DispatchQueue.main.async {
@@ -388,6 +340,75 @@ final class NotchRuntimeCoordinator {
         }
     }
 
+    private func configureSurface(_ window: NotchWindowController, model: NotchViewModel) {
+        model.onOpenThread = { [weak self] threadID in
+            self?.openThread(threadID)
+        }
+        model.onActivateChatGPT = { [weak self] in
+            self?.activateChatGPT()
+        }
+        model.onHoverChanged = { [weak self, weak window] hovered in
+            guard let window else { return }
+            self?.setHovered(hovered, on: window)
+        }
+        model.accountsService = accountsService
+        model.onResetScheduleExpandedChanged = { [weak self] isExpanded in
+            self?.setResetScheduleExpanded(isExpanded)
+        }
+        model.onUseResetCredit = { [weak self] credit in
+            Task { @MainActor [weak self] in self?.useResetCredit(credit) }
+        }
+        model.onAccountDrawerExpandedChanged = { [weak self] isExpanded in
+            self?.setAccountDrawerExpanded(isExpanded)
+        }
+        model.onAccountPickerFilterChanged = { [weak self] filter in
+            self?.setAccountPickerFilter(filter)
+        }
+        model.onAccountCardConfirmationChanged = { [weak self] confirmation in
+            self?.setAccountCardConfirmation(confirmation, fromMenu: false)
+        }
+        model.onRequestMenuAccountCardConfirmation = { [weak self] confirmation in
+            self?.setAccountCardConfirmation(confirmation, fromMenu: true)
+        }
+        model.onConfirmAccountSwitch = { [weak self] id in
+            self?.confirmAccountSwitch(id)
+        }
+        model.onConfirmAccountDelete = { [weak self] id in
+            self?.confirmAccountDelete(id)
+        }
+        model.onRefreshAllAccountQuotas = { [weak self] in
+            self?.refreshAllAccountQuotas()
+        }
+        model.onRefreshSingleAccountQuota = { [weak self] id in
+            self?.refreshSingleAccountQuota(id)
+        }
+        model.onAddAccountByBrowserLogin = { [weak self] in
+            self?.addAccountByBrowserLogin()
+        }
+        model.onAdoptLocalAccountLogin = { [weak self] in
+            self?.adoptLocalAccountLogin()
+        }
+        model.onImportAccountAuthFile = { [weak self] in
+            self?.importAccountAuthFile()
+        }
+        model.onOpenAccountSettings = { [weak self] accountID in
+            self?.openAccountSettings(editingAccountID: accountID)
+        }
+        model.onDismissAccountSwitchError = { [weak self] in
+            self?.dismissAccountSwitchError()
+        }
+        model.onDismissAccountDrawerNotice = { [weak self] in
+            self?.dismissAccountDrawerNotice()
+        }
+        model.onRelaunchCodexForAuthDrift = { [weak self] in
+            self?.relaunchCodexForAuthDrift()
+        }
+
+        window.onOpenThread = model.onOpenThread
+        window.onActivateChatGPT = model.onActivateChatGPT
+        window.setRootView(NotchView(model: model))
+    }
+
     func stop() {
         guard started else { return }
         started = false
@@ -433,7 +454,7 @@ final class NotchRuntimeCoordinator {
         isAccountDrawerExpanded = false
         accountCardConfirmation = nil
         accountDrawerNotice = nil
-        viewModel.hoveredAccountID = nil
+        allViewModels.filter { $0.hoveredAccountID != nil }.forEach { $0.hoveredAccountID = nil }
 
         frontmostMonitor.stop()
         rolloutMonitor.stop()
@@ -443,6 +464,10 @@ final class NotchRuntimeCoordinator {
             animationsEnabled: animationsEnabled
         )
         windowController.hideNotchPanel()
+        additionalSurfaces.values.forEach { $0.window.hideNotchPanel() }
+        additionalSurfaces.removeAll()
+        primaryDisplayID = nil
+        hoveredWindow = nil
     }
 
     deinit {
@@ -494,7 +519,7 @@ final class NotchRuntimeCoordinator {
             snapshot, initialScanComplete: initialSessionScanComplete, now: now
         )
         guard snapshot != lastSessionSnapshot else {
-            viewModel.updateClock(now: now)
+            allViewModels.forEach { $0.updateClock(now: now) }
             refreshTitlesIfNeeded(now: now)
             if feedbackChanged { render(now: now) }
             return
@@ -509,7 +534,7 @@ final class NotchRuntimeCoordinator {
         latestDesktopRolloutRateLimit = snapshot.latestDesktopRateLimit
         let driftChanged = recomputeSessionAuthDrift(now: now)
         guard sessionsChanged || driftChanged || rateLimitChanged || feedbackChanged else {
-            viewModel.updateClock(now: now)
+            allViewModels.forEach { $0.updateClock(now: now) }
             refreshTitlesIfNeeded(now: now)
             return
         }
@@ -899,9 +924,11 @@ final class NotchRuntimeCoordinator {
         }
         // The monitor calls this for every app switch, including transitions
         // between two non-Codex apps that both map to `false`.
-        windowController.reassertNotchPanelAfterApplicationSwitch(
-            displayIsEnabled: runtimePreferences.notchDisplayEnabled
-        )
+        for window in [windowController] + additionalSurfaces.values.map(\.window) {
+            window.reassertNotchPanelAfterApplicationSwitch(
+                displayIsEnabled: runtimePreferences.notchDisplayEnabled
+            )
+        }
     }
 
     private func toggleNotchDisplay() {
@@ -913,13 +940,21 @@ final class NotchRuntimeCoordinator {
         )
     }
 
-    private func setHovered(_ hovered: Bool) {
-        guard isPointerInside != hovered else { return }
+    private func setHovered(_ hovered: Bool, on window: NotchWindowController) {
+        guard started else { return }
+        if hovered, hoveredWindow !== window {
+            guard window === windowController || additionalSurfaces.values.contains(where: { $0.window === window }) else {
+                return
+            }
+            resetHoverState()
+            hoveredWindow = window
+        }
+        guard hoveredWindow === window, isPointerInside != hovered else { return }
         isPointerInside = hovered
 
         // Prepare the hover canvas before publishing the small shell response.
         // Reentry during a card transition keeps its accepted curve intact.
-        if !isHovered && viewModel.state != .hidden && !windowController.isCardTransitionInFlight {
+        if !isHovered && runtimePreferences.notchDisplayEnabled && !window.isCardTransitionInFlight {
             render()
         }
 
@@ -964,13 +999,11 @@ final class NotchRuntimeCoordinator {
             self.hoverCollapseWorkItem = nil
             guard self.isHovered, !self.isPointerInside, !self.isMenuTracking else { return }
             if recheckPointerBeforeCollapse,
-               self.windowController.containsScreenPoint(self.screenMouseLocationProvider()) {
+               self.hoveredWindow?.containsScreenPoint(self.screenMouseLocationProvider()) == true {
                 self.isPointerInside = true
                 return
             }
-            self.isHovered = false
-            self.isResetScheduleExpanded = false
-            self.clearAccountDrawerInteractionState()
+            self.resetHoverState()
             self.render()
         }
         hoverCollapseWorkItem = workItem
@@ -1035,7 +1068,7 @@ final class NotchRuntimeCoordinator {
         pendingMenuGraceDelay = nil
         guard started, isHovered else { return }
 
-        if windowController.containsScreenPoint(screenMouseLocationProvider()) {
+        if hoveredWindow?.containsScreenPoint(screenMouseLocationProvider()) == true {
             isPointerInside = true
             hoverCollapseWorkItem?.cancel()
             hoverCollapseWorkItem = nil
@@ -1056,7 +1089,7 @@ final class NotchRuntimeCoordinator {
             pendingMenuGraceDelay = max(pendingMenuGraceDelay ?? 0, graceDelay)
             return
         }
-        if windowController.containsScreenPoint(screenMouseLocationProvider()) {
+        if hoveredWindow?.containsScreenPoint(screenMouseLocationProvider()) == true {
             isPointerInside = true
         } else {
             isPointerInside = false
@@ -1065,6 +1098,7 @@ final class NotchRuntimeCoordinator {
     }
 
     private func resetHoverState() {
+        hoveredWindow = nil
         hoverExpandWorkItem?.cancel()
         hoverExpandWorkItem = nil
         hoverCollapseWorkItem?.cancel()
@@ -1080,7 +1114,7 @@ final class NotchRuntimeCoordinator {
     private func clearAccountDrawerInteractionState() {
         isAccountDrawerExpanded = false
         accountCardConfirmation = nil
-        viewModel.hoveredAccountID = nil
+        allViewModels.filter { $0.hoveredAccountID != nil }.forEach { $0.hoveredAccountID = nil }
     }
 
     private func setResetScheduleExpanded(_ isExpanded: Bool) {
@@ -1100,7 +1134,7 @@ final class NotchRuntimeCoordinator {
         isAccountDrawerExpanded = isExpanded
         if !isExpanded {
             accountCardConfirmation = nil
-            viewModel.hoveredAccountID = nil
+            allViewModels.filter { $0.hoveredAccountID != nil }.forEach { $0.hoveredAccountID = nil }
         } else if let accountsService {
             Task { @MainActor [weak accountsService] in
                 await accountsService?.refreshStaleQuotas(ttl: 120)
@@ -1201,8 +1235,8 @@ final class NotchRuntimeCoordinator {
         let language = currentLanguage
         let label = accountsService.account(withID: id)?.shortLabel ?? ""
         accountCardConfirmation = nil
-        if viewModel.hoveredAccountID == id {
-            viewModel.hoveredAccountID = nil
+        for model in allViewModels where model.hoveredAccountID == id {
+            model.hoveredAccountID = nil
         }
         do {
             try accountsService.delete(id)
@@ -1387,19 +1421,22 @@ final class NotchRuntimeCoordinator {
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
-            self?.viewModel.bumpAccountsRevision()
+            self?.allViewModels.forEach { $0.bumpAccountsRevision() }
             self?.scheduleRenderForAccountChange()
         }
         .store(in: &accountsCancellables)
 
-        viewModel.$hoveredAccountID
+        observeAccountHover(viewModel).store(in: &accountsCancellables)
+    }
+
+    private func observeAccountHover(_ model: NotchViewModel) -> AnyCancellable {
+        model.$hoveredAccountID
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.started, self.isAccountDrawerExpanded else { return }
                 self.scheduleRenderForAccountChange()
             }
-            .store(in: &accountsCancellables)
     }
 
     private func scheduleRenderForAccountChange() {
@@ -1578,87 +1615,115 @@ final class NotchRuntimeCoordinator {
     }
 
     private func render(now: Date? = nil) {
-        let renderDate = now ?? nowProvider()
-        let preferences = runtimePreferences
-        guard let screen = NotchScreenMetrics.preferredScreen() else {
-            resetHoverState()
+        guard started else { return }
+        let screens = screensProvider().compactMap { screen in
+            Self.displayID(screen).map { (id: $0, screen: screen) }
+        }
+        let connectedIDs = Set(screens.map(\.id))
+        let newPrimaryID = primaryDisplayID.flatMap { connectedIDs.contains($0) ? $0 : nil }
+            ?? NotchScreenMetrics.preferredScreen().flatMap(Self.displayID).flatMap {
+                connectedIDs.contains($0) ? $0 : nil
+            }
+            ?? screens.first?.id
+
+        if primaryDisplayID != newPrimaryID {
+            if hoveredWindow === windowController { resetHoverState() }
+            primaryDisplayID = newPrimaryID
+        }
+        for id in Array(additionalSurfaces.keys) where !connectedIDs.contains(id) || id == newPrimaryID {
+            guard let surface = additionalSurfaces.removeValue(forKey: id) else { continue }
+            if hoveredWindow === surface.window { resetHoverState() }
+            surface.window.hideNotchPanel()
+        }
+        guard newPrimaryID != nil else {
             windowController.hideNotchPanel()
             return
         }
+
+        let renderDate = now ?? nowProvider()
+        if !isHovered {
+            isResetScheduleExpanded = false
+            clearAccountDrawerInteractionState()
+        }
+        let feedback = completionFeedback.feedback.map {
+            CompletedSession(session: $0.session.withTitle(threadTitles[$0.session.threadID]), completedAt: $0.completedAt)
+        }
+        for (id, screen) in screens {
+            if id == newPrimaryID {
+                renderSurface(windowController, model: viewModel, screen: screen, now: renderDate, feedback: feedback)
+            } else {
+                if additionalSurfaces[id] == nil {
+                    let window = NotchWindowController()
+                    let model = NotchViewModel()
+                    configureSurface(window, model: model)
+                    additionalSurfaces[id] = DisplaySurface(
+                        window: window,
+                        model: model,
+                        accountHoverObservation: accountsService.map { _ in observeAccountHover(model) }
+                    )
+                }
+                if let surface = additionalSurfaces[id] {
+                    renderSurface(surface.window, model: surface.model, screen: screen, now: renderDate, feedback: feedback)
+                }
+            }
+        }
+    }
+
+    private func renderSurface(
+        _ window: NotchWindowController,
+        model: NotchViewModel,
+        screen: NSScreen,
+        now: Date,
+        feedback: CompletedSession?
+    ) {
+        let preferences = runtimePreferences
         let metrics = NotchScreenMetrics(screen: screen)
         let baseLayout = NotchGeometry.layout(metrics: metrics, leftIndicatorEnabled: preferences.leftIndicatorEnabled)
-
         if NotchPanelVisibilityPolicy.shouldUseMenuBarFallback(
             layoutMode: baseLayout.mode,
             displayIsEnabled: preferences.notchDisplayEnabled
         ) {
-            resetHoverState()
-            viewModel.update(
-                state: .hidden,
-                now: renderDate,
-                layoutMode: baseLayout.mode,
-                animationsEnabled: false
-            )
-            windowController.showDisplayDisabledFallback()
+            if hoveredWindow === window { resetHoverState() }
+            model.update(state: .hidden, now: now, layoutMode: baseLayout.mode, animationsEnabled: false)
+            if window === windowController {
+                window.showDisplayDisabledFallback()
+            } else {
+                window.hideNotchPanel()
+            }
             return
         }
-
-        if NotchPanelVisibilityPolicy.shouldKeepHiddenHoverSensor(
+        let isActiveSurface = hoveredWindow === window
+        let isExpandedByHover = isActiveSurface && isHovered
+        let isHiddenSensor = NotchPanelVisibilityPolicy.shouldKeepHiddenHoverSensor(
             layoutMode: baseLayout.mode,
             displayIsEnabled: preferences.notchDisplayEnabled
-        ), !isHovered {
-            return renderHiddenHoverSensor(
-                now: renderDate,
-                screen: screen,
-                metrics: metrics
-            )
-        }
-
-        let input = NotchPresentationInput(
-            now: renderDate,
-            isChatGPTFrontmost: isChatGPTFrontmost,
-            activeSessions: activeSessions,
-            recentCompletions: recentCompletions,
-            usage: effectiveUsage,
-            isHovered: isHovered,
-            completionFeedback: completionFeedback.feedback.map {
-                CompletedSession(session: $0.session.withTitle(threadTitles[$0.session.threadID]), completedAt: $0.completedAt)
-            }
-        )
-
-        let state = NotchPresentationReducer.reduce(input)
-        let stateForWindow: NotchPresentationState
-        if baseLayout.mode == .menuBarFallback {
-            stateForWindow = NotchPresentationReducer.reduce(
-                NotchPresentationInput(
-                    now: input.now,
-                    isChatGPTFrontmost: input.isChatGPTFrontmost,
-                    activeSessions: input.activeSessions,
-                    recentCompletions: input.recentCompletions,
-                    usage: input.usage,
-                    isHovered: true,
-                    completionFeedback: input.completionFeedback
-                )
-            )
+        ) && !isExpandedByHover
+        let displayState: NotchPresentationState
+        if isHiddenSensor {
+            displayState = .hidden
         } else {
-            stateForWindow = state
+            displayState = NotchPresentationReducer.reduce(
+                NotchPresentationInput(
+                    now: now,
+                    isChatGPTFrontmost: isChatGPTFrontmost,
+                    activeSessions: activeSessions,
+                    recentCompletions: recentCompletions,
+                    usage: effectiveUsage,
+                    isHovered: isExpandedByHover,
+                    completionFeedback: feedback
+                )
+            ).limitingRecentConversations(to: recentConversationLimit)
         }
-        let displayState = stateForWindow.limitingRecentConversations(
-            to: recentConversationLimit
-        )
-        guard case .expanded = displayState else {
-            isResetScheduleExpanded = false
-            clearAccountDrawerInteractionState()
-            return renderCompactState(displayState, now: renderDate, screen: screen, metrics: metrics)
-        }
-        if resetCreditCount(in: displayState) == 0 {
-            isResetScheduleExpanded = false
-        }
+        let isExpanded: Bool
+        if case .expanded = displayState { isExpanded = true } else { isExpanded = false }
         let accountLayout = currentAccountSectionLayout
-        if !accountLayout.isConfirmingAccount {
+        if isExpanded && resetCreditCount(in: displayState) == 0 {
+            isResetScheduleExpanded = false
+        }
+        if isExpanded && !accountLayout.isConfirmingAccount {
             accountCardConfirmation = nil
         }
-        let layout = NotchGeometry.layout(
+        let layout = isExpanded ? NotchGeometry.layout(
             metrics: metrics,
             leftIndicatorEnabled: preferences.leftIndicatorEnabled,
             quotaExpandedSize: quotaExpandedContentSize(
@@ -1671,129 +1736,53 @@ final class NotchRuntimeCoordinator {
                 isResetScheduleExpanded: isResetScheduleExpanded,
                 accountLayout: accountLayout
             )
-        )
+        ) : baseLayout
         let targetFrame = layout.frame(for: displayState)
-        // The controller allocates the final canvas before the SwiftUI state
-        // changes. That lets the island grow within one stable window instead
-        // of animating the NSPanel itself.
-        let transitionIdentifier = windowController.prepare(
-            layout: layout,
-            state: displayState,
-            isHovering: isPointerInside,
-            animationsEnabled: animationsEnabled
-        )
-        let animationWillComplete = viewModel.update(
-            state: displayState,
-            now: renderDate,
-            layoutMode: layout.mode,
-            cameraSafeAreaInset: layout.mode == .notch
-                ? max(0, screen.safeAreaInsets.top)
-                : 0,
-            compactWidth: layout.compactFrame.width,
-            compactHeight: layout.compactFrame.height,
-            compactLeadingInset: layout.compactLeadingInset,
-            surfaceSize: targetFrame.size,
-            isResetScheduleExpanded: isResetScheduleExpanded,
-            isAccountDrawerExpanded: accountLayout.isDrawerExpanded,
-            accountPickerFilter: accountPickerFilter,
-            accountCardConfirmation: accountCardConfirmation,
-            accountDrawerNotice: accountDrawerNotice,
-            sessionAuthDrift: sessionAuthDrift,
-            isPointerInside: isPointerInside,
-            animationsEnabled: animationsEnabled,
-            onSurfaceAnimationCompleted: { [weak windowController] in
-                windowController?.finishSurfaceAnimation(
-                    identifier: transitionIdentifier, targetFrame: targetFrame
-                )
-            }
-        )
-        windowController.settleFrame(
-            layout: layout,
-            state: displayState,
-            animationsEnabled: animationsEnabled,
-            animationWillComplete: animationWillComplete
-        )
-    }
+        let isHovering = isActiveSurface && isPointerInside && displayState != .hidden
+        let shouldAnimate = animationsEnabled && !isHiddenSensor
 
-    private func renderHiddenHoverSensor(
-        now: Date,
-        screen: NSScreen,
-        metrics: NotchScreenMetrics
-    ) {
-        let layout = NotchGeometry.layout(metrics: metrics, leftIndicatorEnabled: runtimePreferences.leftIndicatorEnabled)
-        guard layout.mode != .menuBarFallback else {
-            windowController.showDisplayDisabledFallback()
-            return
+        if model !== viewModel {
+            if model.isUsingResetCredit != viewModel.isUsingResetCredit {
+                model.isUsingResetCredit = viewModel.isUsingResetCredit
+            }
+            if model.isAwaitingResetConfirmation != viewModel.isAwaitingResetConfirmation {
+                model.isAwaitingResetConfirmation = viewModel.isAwaitingResetConfirmation
+            }
         }
 
-        let hiddenState = NotchPresentationState.hidden
-        let targetFrame = layout.frame(for: hiddenState)
-        windowController.prepare(
-            layout: layout,
-            state: hiddenState,
-            animationsEnabled: false
-        )
-        viewModel.update(
-            state: hiddenState,
-            now: now,
-            layoutMode: layout.mode,
-            cameraSafeAreaInset: max(0, screen.safeAreaInsets.top),
-            compactWidth: layout.compactFrame.width,
-            compactHeight: layout.compactFrame.height,
-            compactLeadingInset: layout.compactLeadingInset,
-            surfaceSize: targetFrame.size,
-            isResetScheduleExpanded: false,
-            animationsEnabled: false
-        )
-        windowController.settleFrame(
-            layout: layout,
-            state: hiddenState,
-            animationsEnabled: false
-        )
-    }
-
-    private func renderCompactState(
-        _ displayState: NotchPresentationState,
-        now: Date,
-        screen: NSScreen,
-        metrics: NotchScreenMetrics
-    ) {
-        let layout = NotchGeometry.layout(metrics: metrics, leftIndicatorEnabled: runtimePreferences.leftIndicatorEnabled)
-        let targetFrame = layout.frame(for: displayState)
-        let transitionIdentifier = windowController.prepare(
+        // Allocate the canvas before SwiftUI animates the surface inside it.
+        let transitionIdentifier = window.prepare(
             layout: layout,
             state: displayState,
-            isHovering: isPointerInside && displayState != .hidden,
-            animationsEnabled: animationsEnabled
+            isHovering: isHovering,
+            animationsEnabled: shouldAnimate
         )
-        let animationWillComplete = viewModel.update(
+        let animationWillComplete = model.update(
             state: displayState,
             now: now,
             layoutMode: layout.mode,
-            cameraSafeAreaInset: layout.mode == .notch
-                ? max(0, screen.safeAreaInsets.top)
-                : 0,
+            cameraSafeAreaInset: layout.mode == .notch ? max(0, screen.safeAreaInsets.top) : 0,
             compactWidth: layout.compactFrame.width,
             compactHeight: layout.compactFrame.height,
             compactLeadingInset: layout.compactLeadingInset,
-            surfaceSize: displayState == .hidden ? targetFrame.size : layout.compactFrame.size,
-            isResetScheduleExpanded: false,
+            surfaceSize: isExpanded || displayState == .hidden ? targetFrame.size : layout.compactFrame.size,
+            isResetScheduleExpanded: isExpanded && isResetScheduleExpanded,
+            isAccountDrawerExpanded: isExpanded && accountLayout.isDrawerExpanded,
+            accountPickerFilter: isExpanded ? accountPickerFilter : .defaultFilter,
+            accountCardConfirmation: isExpanded ? accountCardConfirmation : nil,
             accountDrawerNotice: accountDrawerNotice,
-            sessionAuthDrift: sessionAuthDrift,
-            isPointerInside: isPointerInside && displayState != .hidden,
-            animationsEnabled: animationsEnabled,
-            onSurfaceAnimationCompleted: { [weak windowController] in
-                windowController?.finishSurfaceAnimation(
-                    identifier: transitionIdentifier, targetFrame: targetFrame
-                )
+            sessionAuthDrift: isHiddenSensor ? nil : sessionAuthDrift,
+            isPointerInside: isHovering,
+            animationsEnabled: shouldAnimate,
+            onSurfaceAnimationCompleted: { [weak window] in
+                window?.finishSurfaceAnimation(identifier: transitionIdentifier, targetFrame: targetFrame)
             }
         )
-        windowController.settleFrame(
+        window.settleFrame(
             layout: layout,
             state: displayState,
-            animationsEnabled: animationsEnabled,
+            animationsEnabled: shouldAnimate,
             animationWillComplete: animationWillComplete
         )
     }
-
 }
