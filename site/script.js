@@ -46,7 +46,7 @@ const I18N = {
     "privacy.f3": "local app",
     "release.title": "Make the next wait <em>a little less of a guess.</em>",
     "release.download": "Download v0.1.10",
-    "release.note": "Apple Silicon · macOS 14+<br />Open source · MIT License",
+    "release.note": "Apple Silicon · macOS 14+<br />Source-available · MITNC-1.0",
     "footer.tagline": "A tiny native app that lives at the edge of your screen.",
   },
   zh: {
@@ -96,7 +96,7 @@ const I18N = {
     "privacy.f3": "本地应用",
     "release.title": "让下一次等待，<em>少一点猜。</em>",
     "release.download": "下载 v0.1.10",
-    "release.note": "Apple Silicon · macOS 14+<br />开源 · MIT License",
+    "release.note": "Apple Silicon · macOS 14+<br />源码可用 · MITNC-1.0",
     "footer.tagline": "一个待在屏幕边上的原生 macOS 小工具。",
   },
 };

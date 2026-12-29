@@ -9,7 +9,7 @@
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111111?logo=apple)](https://github.com/fengdwx/codex-notch/releases/latest)
 [![Swift 5.9](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](Package.swift)
 [![Latest release](https://img.shields.io/github/v/release/fengdwx/codex-notch?label=下载最新版&color=2ea44f)](https://github.com/fengdwx/codex-notch/releases/latest)
-[![MIT License](https://img.shields.io/badge/License-MIT-4c8bf5)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do)
 
 [**下载最新版**](https://github.com/fengdwx/codex-notch/releases/latest) · [**观看 1080p 演示视频**](docs/assets/codex-notch-demo-zh.mp4) · [**v2.1.0 更新说明**](docs/releases/2.1.0.md) · [English](README.md)
@@ -144,6 +144,6 @@ CodexNotch 是一款完全独立的原生 macOS 应用，不依赖任何第三�
 
 ---
 
-## 开源许可
+## 许可协议
 
-基于 [MIT License](LICENSE) 开源。如果 CodexNotch 帮你把额度和任务状态稳稳留在眼前，欢迎点一颗 Star。
+基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`，源码可用协议）发布。如果 CodexNotch 帮你把额度和任务状态稳稳留在眼前，欢迎点一颗 Star。

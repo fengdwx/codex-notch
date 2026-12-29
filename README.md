@@ -9,7 +9,7 @@
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111111?logo=apple)](https://github.com/fengdwx/codex-notch/releases/latest)
 [![Swift 5.9](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](Package.swift)
 [![Latest Release](https://img.shields.io/github/v/release/fengdwx/codex-notch?label=release&color=2ea44f)](https://github.com/fengdwx/codex-notch/releases/latest)
-[![MIT License](https://img.shields.io/badge/License-MIT-4c8bf5)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do)
 
 [**Download Latest Release**](https://github.com/fengdwx/codex-notch/releases/latest) · [**Watch 1080p Video**](docs/assets/codex-notch-demo-en.mp4) · [**v2.1.0 Release Notes**](docs/releases/2.1.0.md) · [简体中文](README.zh-CN.md)
@@ -145,4 +145,4 @@ CodexNotch is a standalone native macOS app with zero runtime dependency on exte
 
 ## License
 
-Released under the [MIT License](LICENSE). If CodexNotch keeps your quota in sight and saves a few context switches, consider giving it a Star.
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available). If CodexNotch keeps your quota in sight and saves a few context switches, consider giving it a Star.
