@@ -58,6 +58,51 @@ final class CompletionFeedbackRuntimeTests: XCTestCase {
         }
     }
 
+    func testRuntimeTracksConnectedDisplayPanelsAndCleansUpOnStop() async throws {
+        _ = NSApplication.shared
+        let screens = NSScreen.screens
+        guard let firstScreen = screens.first else { throw XCTSkip("No AppKit displays") }
+        var connectedScreens = [firstScreen]
+        let fixture = try Fixture(screensProvider: { connectedScreens })
+        defer { fixture.close() }
+        func visiblePanels() -> [NSWindow] {
+            NSApp.windows.filter { $0 is NotchPanel && $0.isVisible }
+        }
+        func containsPanel(on screen: NSScreen) -> Bool {
+            visiblePanels().contains {
+                screen.frame.minX < $0.frame.midX && $0.frame.midX < screen.frame.maxX
+                    && abs($0.frame.maxY - screen.frame.maxY) < 1
+            }
+        }
+        func screenParametersChanged() {
+            NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        }
+
+        fixture.runtime.start()
+        XCTAssertEqual(visiblePanels().count, 1)
+        XCTAssertTrue(containsPanel(on: firstScreen))
+        connectedScreens = screens
+        screenParametersChanged()
+        XCTAssertEqual(visiblePanels().count, screens.count)
+        XCTAssertTrue(screens.allSatisfy(containsPanel(on:)))
+
+        if let otherScreen = screens.dropFirst().first {
+            connectedScreens = [otherScreen]
+            screenParametersChanged()
+            XCTAssertEqual(visiblePanels().count, 1)
+            XCTAssertTrue(containsPanel(on: otherScreen))
+        }
+        connectedScreens = []
+        screenParametersChanged()
+        XCTAssertTrue(visiblePanels().isEmpty)
+
+        connectedScreens = screens
+        screenParametersChanged()
+        XCTAssertEqual(visiblePanels().count, screens.count)
+        fixture.runtime.stop()
+        XCTAssertTrue(visiblePanels().isEmpty)
+    }
+
     private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         let deadline = Date().addingTimeInterval(4)
         while !condition() && Date() < deadline {
@@ -81,7 +126,7 @@ final class CompletionFeedbackRuntimeTests: XCTestCase {
         let controller: NotchWindowController
         let runtime: NotchRuntimeCoordinator
 
-        init() throws {
+        init(screensProvider: @escaping () -> [NSScreen] = { NSScreen.screens }) throws {
             _ = NSApplication.shared
             controller = NotchWindowController()
             root = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
@@ -98,7 +143,8 @@ final class CompletionFeedbackRuntimeTests: XCTestCase {
             runtime = NotchRuntimeCoordinator(
                 windowController: controller,
                 authReader: CodexAuthReader(environment: ["CODEX_HOME": root.path], homeDirectory: root),
-                sessionStore: store, nowProvider: { clock.now }, userDefaults: defaults, viewModel: model
+                sessionStore: store, nowProvider: { clock.now }, userDefaults: defaults, viewModel: model,
+                screensProvider: screensProvider
             )
         }
 
